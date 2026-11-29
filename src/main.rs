@@ -21,9 +21,9 @@ use clap::Parser;
 use dialoguer::Confirm;
 use flexi_logger::{Logger, LoggerHandle};
 use log::*;
-use r4dcb08_lib::{protocol as proto, tokio_sync_safe_client::SafeClient};
+use r4dcb08_lib::{protocol as proto, tokio_async_safe_client::SafeClient};
 use std::io::{stdout, Write};
-use std::{panic, time::Duration};
+use std::{future::Future, panic, time::Duration};
 
 mod commandline;
 mod daemon;
@@ -63,34 +63,34 @@ fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
 }
 
 macro_rules! print_temperature {
-    ($client:expr) => {
-        let temperatures = $client
-            .read_temperatures()
+    ($client:expr, $timeout:expr) => {
+        let temperatures = await_modbus($timeout, $client.read_temperatures())
+            .await
             .with_context(|| "Cannot read temperatures")?;
         println!("Temperatures (°C): {}", temperatures)
     };
 }
 
 macro_rules! print_temperature_correction {
-    ($client:expr) => {
-        let corrections = $client
-            .read_temperature_correction()
+    ($client:expr, $timeout:expr) => {
+        let corrections = await_modbus($timeout, $client.read_temperature_correction())
+            .await
             .with_context(|| "Cannot read temperature corrections")?;
         println!("Temperature corrections (°C): {}", corrections);
     };
 }
 macro_rules! print_baud_rate {
-    ($client:expr) => {
-        let baud_rate = $client
-            .read_baud_rate()
+    ($client:expr, $timeout:expr) => {
+        let baud_rate = await_modbus($timeout, $client.read_baud_rate())
+            .await
             .with_context(|| "Cannot read baud rate")?;
         println!("Baud rate: {}", baud_rate);
     };
 }
 macro_rules! print_automatic_report {
-    ($client:expr) => {
-        let rsp = $client
-            .read_automatic_report()
+    ($client:expr, $timeout:expr) => {
+        let rsp = await_modbus($timeout, $client.read_automatic_report())
+            .await
             .with_context(|| "Cannot read automatic report")?;
         println!("Automatic report in seconds (0 means disabled): {}", *rsp);
     };
@@ -133,21 +133,33 @@ fn check_rtu_delay(user_delay: Duration, baud_rate: &proto::BaudRate) -> Duratio
     }
 }
 
-fn rtu_scan(
+async fn await_modbus<T>(
+    timeout: Duration,
+    operation: impl Future<Output = std::result::Result<T, r4dcb08_lib::tokio_common::Error>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, operation)
+        .await
+        .context("Modbus operation timed out")?
+        .context("Modbus operation failed")
+}
+
+async fn rtu_scan(
     device_name: &str,
     baud_rate: &proto::BaudRate,
     timeout: Duration,
 ) -> Result<proto::Address> {
-    let mut ctx = tokio_modbus::client::sync::rtu::connect_slave(
-        &r4dcb08_lib::tokio_common::serial_port_builder(device_name, baud_rate),
-        tokio_modbus::Slave(*proto::Address::BROADCAST),
-    )
-    .with_context(|| {
+    let builder = r4dcb08_lib::tokio_common::serial_port_builder(device_name, baud_rate);
+    let port = tokio_serial::SerialStream::open(&builder).with_context(|| {
         format!("Cannot open serial port {device_name} for scanning at baud {baud_rate}")
     })?;
-    ctx.set_timeout(timeout);
-    let mut client = SafeClient::new(ctx);
-    client.read_address().with_context(|| "Cannot read address")
+    let ctx = tokio_modbus::client::rtu::attach_slave(
+        port,
+        tokio_modbus::Slave(*proto::Address::BROADCAST),
+    );
+    let client = SafeClient::new(ctx);
+    await_modbus(timeout, client.read_address())
+        .await
+        .with_context(|| "Cannot read address")
 }
 
 /// Prompts the user for confirmation when an operation requires only one module on the bus.
@@ -168,7 +180,7 @@ fn confirm_only_one_module_connected() -> Result<bool> {
 /// Handles the RTU scan command.
 ///
 /// This function iterates through all supported baud rates and attempts to find a device.
-fn handle_rtu_scan(
+async fn handle_rtu_scan(
     device: &str,
     delay: Duration,
     timeout: Duration,
@@ -193,7 +205,7 @@ fn handle_rtu_scan(
 
         let scan_attempt_delay = check_rtu_delay(delay, &baud_rate);
 
-        match rtu_scan(device, &baud_rate, timeout) {
+        match rtu_scan(device, &baud_rate, timeout).await {
             Ok(address) => {
                 println!("SUCCESS!");
                 println!("  Device found with RS485 Address: {address}");
@@ -208,7 +220,7 @@ fn handle_rtu_scan(
                 } else {
                     trace!("Scan error at {baud_rate} baud: {error:?}"); // Keep for trace if needed
                 }
-                std::thread::sleep(scan_attempt_delay); // Wait before trying next baud rate
+                tokio::time::sleep(scan_attempt_delay).await;
             }
         }
     }
@@ -217,31 +229,26 @@ fn handle_rtu_scan(
 }
 
 /// Creates a new R4DCB08 client based on the provided command-line arguments.
-fn create_safe_client<'a>(
-    connection: &'a commandline::CliConnection,
-    delay: &mut Duration,
+pub(crate) async fn connect_context(
+    connection: &commandline::CliConnection,
     timeout: Duration,
-) -> Result<(SafeClient, &'a commandline::CliCommands)> {
-    let (mut ctx, command_to_execute) = match connection {
+) -> Result<tokio_modbus::client::Context> {
+    match connection {
         commandline::CliConnection::Tcp {
             address: tcp_address_str,
             slave,
-            command,
+            ..
         } => {
             let socket_addr = tcp_address_str
                 .parse()
                 .with_context(|| format!("Invalid TCP address format: '{tcp_address_str}'"))?;
-            info!("Attempting to connect via TCP to {socket_addr} (Slave: {slave})...");
-            (
-                tokio_modbus::client::sync::tcp::connect_slave(
-                    socket_addr,
-                    tokio_modbus::Slave(**slave),
-                )
-                .with_context(|| {
-                    format!("Failed to connect to Modbus TCP device at {socket_addr}")
-                })?,
-                command,
+            tokio::time::timeout(
+                timeout,
+                tokio_modbus::client::tcp::connect_slave(socket_addr, tokio_modbus::Slave(**slave)),
             )
+            .await
+            .context("Timed out connecting to Modbus TCP device")?
+            .with_context(|| format!("Failed to connect to Modbus TCP device at {socket_addr}"))
         }
         commandline::CliConnection::Rtu {
             device,
@@ -254,7 +261,6 @@ fn create_safe_client<'a>(
                     info!("QueryAddress command aborted by user.");
                     std::process::exit(0);
                 }
-                // For QueryAddress, always use the broadcast address.
                 if address != &proto::Address::BROADCAST {
                     info!(
                         "Overriding specified address {address} with broadcast address {} for QueryAddress command.",
@@ -269,28 +275,48 @@ fn create_safe_client<'a>(
             info!(
                 "Attempting to connect via RTU to device {device} (Address: {final_device_address}, Baud: {baud_rate})..."
             );
-            *delay = check_rtu_delay(*delay, baud_rate);
-            (
-                tokio_modbus::client::sync::rtu::connect_slave(
-                    &r4dcb08_lib::tokio_common::serial_port_builder(device, baud_rate),
-                    tokio_modbus::Slave(*final_device_address),
-                )?,
-                command,
-            )
+            let builder = r4dcb08_lib::tokio_common::serial_port_builder(device, baud_rate);
+            let port = tokio_serial::SerialStream::open(&builder)
+                .with_context(|| format!("Failed to open RTU serial device {device}"))?;
+            Ok(tokio_modbus::client::rtu::attach_slave(
+                port,
+                tokio_modbus::Slave(*final_device_address),
+            ))
         }
         commandline::CliConnection::RtuScan { .. } => {
-            unreachable!("RtuScan should be handled earlier.")
+            bail!("RTU scan does not create a persistent client")
+        }
+    }
+}
+
+async fn create_safe_client<'a>(
+    connection: &'a commandline::CliConnection,
+    delay: &mut Duration,
+    timeout: Duration,
+) -> Result<(SafeClient, &'a commandline::CliCommands)> {
+    let command = match connection {
+        commandline::CliConnection::Tcp { command, .. }
+        | commandline::CliConnection::Rtu { command, .. } => command,
+        commandline::CliConnection::RtuScan { .. } => {
+            bail!("RTU scan should be handled separately")
         }
     };
-    ctx.set_timeout(timeout);
-    Ok((SafeClient::new(ctx), command_to_execute))
+    if let commandline::CliConnection::Rtu { baud_rate, .. } = connection {
+        *delay = check_rtu_delay(*delay, baud_rate);
+    }
+    let context = connect_context(connection, timeout).await?;
+    Ok((SafeClient::new(context), command))
 }
 
 /// Handles the factory reset command.
 ///
 /// This function prompts the user for confirmation, verifies the connection to the device,
 /// and then sends the factory reset command.
-fn handle_factory_reset(client: &mut SafeClient, delay: Duration) -> Result<()> {
+async fn handle_factory_reset(
+    client: &SafeClient,
+    delay: Duration,
+    timeout: Duration,
+) -> Result<()> {
     info!("Executing: Factory Reset");
     println!(
         "WARNING: This will reset the R4DCB08 module to its factory default settings:\n\
@@ -320,37 +346,33 @@ fn handle_factory_reset(client: &mut SafeClient, delay: Duration) -> Result<()> 
     print!("Verifying current connection to device before reset... ");
     stdout().flush().context("Failed to flush stdout")?;
 
-    match client.read_temperatures() {
+    match await_modbus(timeout, client.read_temperatures()).await {
         Ok(_) => {
             println!("connection OK.");
         }
         Err(err) => {
             println!("failed");
-            return Err(err.into());
+            return Err(err);
         }
     }
 
-    std::thread::sleep(delay);
+    tokio::time::sleep(delay).await;
 
     info!("Sending factory reset command...");
-    if let Err(error) = client.factory_reset() {
-        let ignore_error = if let r4dcb08_lib::tokio_common::Error::Modbus(
-            tokio_modbus::Error::Transport(error),
-        ) = &error
-        {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                // After the a successful factory reset we get no response :-(
-                debug!("Reset to factory settings returned TimeOut error, can be ignored");
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+    if let Err(error) = await_modbus(timeout, client.factory_reset()).await {
+        let ignore_error = matches!(
+            error.downcast_ref::<r4dcb08_lib::tokio_common::Error>(),
+            Some(r4dcb08_lib::tokio_common::Error::Modbus(
+                tokio_modbus::Error::Transport(error)
+            )) if error.kind() == std::io::ErrorKind::TimedOut
+        );
+        if ignore_error {
+            // After a successful factory reset the device does not respond.
+            debug!("Reset to factory settings returned a timeout, which can be ignored");
+        }
 
         if !ignore_error {
-            return Err(error.into());
+            return Err(error);
         }
     }
     println!("Factory reset command sent successfully.");
@@ -360,7 +382,8 @@ fn handle_factory_reset(client: &mut SafeClient, delay: Duration) -> Result<()> 
     Ok(())
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let args = commandline::CliArgs::parse();
 
     // 1. Initialize logging as early as possible
@@ -377,59 +400,83 @@ fn main() -> Result<()> {
             args.delay,
             args.timeout,
             args.verbose.log_level_filter(),
-        );
+        )
+        .await;
+    }
+
+    let command_to_execute = match &args.connection {
+        commandline::CliConnection::Tcp { command, .. }
+        | commandline::CliConnection::Rtu { command, .. } => command,
+        commandline::CliConnection::RtuScan { .. } => unreachable!(),
+    };
+
+    if let commandline::CliCommands::Daemon {
+        poll_interval,
+        output,
+    } = command_to_execute
+    {
+        let delay = match &args.connection {
+            commandline::CliConnection::Rtu { baud_rate, .. } => {
+                check_rtu_delay(args.delay, baud_rate)
+            }
+            _ => args.delay,
+        };
+        daemon::run(
+            &args.connection,
+            output.clone(),
+            delay.max(*poll_interval),
+            args.timeout,
+        )
+        .await?;
+        return Ok(());
     }
 
     // 3. Setup for regular TCP/RTU commands
     let mut delay = args.delay;
-    let (mut client, command_to_execute) =
-        create_safe_client(&args.connection, &mut delay, args.timeout)?;
+    let timeout = args.timeout;
+    let (client, command_to_execute) =
+        create_safe_client(&args.connection, &mut delay, args.timeout).await?;
 
     // 4. Execute the command
     match command_to_execute {
-        commandline::CliCommands::Daemon {
-            poll_interval,
-            output,
-        } => {
-            daemon::run(&mut client, output.clone(), delay.max(*poll_interval))?;
-        }
+        commandline::CliCommands::Daemon { .. } => unreachable!(),
         commandline::CliCommands::Read => {
             info!("Executing: Read Temperatures");
-            print_temperature!(&mut client);
+            print_temperature!(&client, timeout);
         }
         commandline::CliCommands::ReadCorrection => {
             info!("Executing: Read Temperature Corrections");
-            print_temperature_correction!(&mut client);
+            print_temperature_correction!(&client, timeout);
         }
         commandline::CliCommands::ReadBaudRate => {
             info!("Executing: Read Baud Rate");
-            print_baud_rate!(&mut client);
+            print_baud_rate!(&client, timeout);
         }
         commandline::CliCommands::ReadAutomaticReport => {
             info!("Executing: Read Automatic Report Interval");
-            print_automatic_report!(&mut client);
+            print_automatic_report!(&client, timeout);
         }
         commandline::CliCommands::ReadAll => {
             info!("Executing: Read All Device Values");
-            print_temperature!(&mut client);
-            std::thread::sleep(delay);
-            print_temperature_correction!(&mut client);
-            std::thread::sleep(delay);
-            print_baud_rate!(&mut client);
-            std::thread::sleep(delay);
-            print_automatic_report!(&mut client);
+            print_temperature!(&client, timeout);
+            tokio::time::sleep(delay).await;
+            print_temperature_correction!(&client, timeout);
+            tokio::time::sleep(delay).await;
+            print_baud_rate!(&client, timeout);
+            tokio::time::sleep(delay).await;
+            print_automatic_report!(&client, timeout);
         }
         commandline::CliCommands::QueryAddress => {
             info!("Executing: Query Device Address (Broadcast)");
-            let address = client
-                .read_address()
+            let address = await_modbus(timeout, client.read_address())
+                .await
                 .with_context(|| "Cannot read RS485 address")?;
             println!("RS485 address: {address}");
         }
         commandline::CliCommands::SetCorrection { channel, value } => {
             info!("Executing: Set Temperature Correction for Channel {channel} to {value} °C");
-            client
-                .set_temperature_correction(*channel, *value)
+            await_modbus(timeout, client.set_temperature_correction(*channel, *value))
+                .await
                 .with_context(|| {
                     format!("Failed to set temperature correction for channel {channel} to {value}")
                 })?;
@@ -439,8 +486,8 @@ fn main() -> Result<()> {
         }
         commandline::CliCommands::SetBaudRate { new_baud_rate } => {
             info!("Executing: Set Baud Rate to {new_baud_rate}");
-            client
-                .set_baud_rate(*new_baud_rate)
+            await_modbus(timeout, client.set_baud_rate(*new_baud_rate))
+                .await
                 .with_context(|| format!("Failed to set baud rate to {new_baud_rate}"))?;
             println!(
                 "Baud rate set to {new_baud_rate}. Important: Power cycle the device for this change to take effect!"
@@ -450,8 +497,8 @@ fn main() -> Result<()> {
             address: new_address,
         } => {
             info!("Executing: Set Device Address to {new_address}");
-            client
-                .set_address(*new_address)
+            await_modbus(timeout, client.set_address(*new_address))
+                .await
                 .with_context(|| format!("Failed to set new RS485 address to {new_address}"))?;
             println!(
                 "Device address successfully set to {new_address}. Subsequent communication must use this new address."
@@ -462,12 +509,14 @@ fn main() -> Result<()> {
                 "Executing: Set Automatic Report Interval to {} seconds",
                 report_time.as_secs()
             );
-            client.set_automatic_report(*report_time).with_context(|| {
-                format!(
-                    "Failed to set automatic report interval to {}s",
-                    report_time.as_secs()
-                )
-            })?;
+            await_modbus(timeout, client.set_automatic_report(*report_time))
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to set automatic report interval to {}s",
+                        report_time.as_secs()
+                    )
+                })?;
             if report_time.is_disabled() {
                 println!("Automatic temperature reporting disabled successfully.");
             } else {
@@ -478,7 +527,7 @@ fn main() -> Result<()> {
             }
         }
         commandline::CliCommands::FactoryReset => {
-            handle_factory_reset(&mut client, delay)?;
+            handle_factory_reset(&client, delay, timeout).await?;
         }
     }
 

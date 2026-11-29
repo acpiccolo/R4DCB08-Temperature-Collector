@@ -3,7 +3,7 @@
 //!
 //! This crate provides two main ways to interact with the R413D08 relay module:
 //!
-//! 1.  **High-Level, Safe Clients**: Stateful, thread-safe clients that are easy to share and use in concurrent applications. This is the recommended approach for most users. See [`tokio_sync_safe_client::SafeClient`] (blocking) and [`tokio_async_safe_client::SafeClient`] (`async`).
+//! 1.  **High-Level, Safe Clients**: Stateful, thread-safe clients that are easy to share and use in concurrent applications. The asynchronous [`tokio_async_safe_client::SafeClient`] is recommended for new applications; [`tokio_sync_safe_client::SafeClient`] remains available for blocking library users.
 //!
 //! 2.  **Low-Level, Stateless Functions**: A set of stateless functions that
 //!     directly map to the device's Modbus commands. This API offers maximum
@@ -51,24 +51,25 @@
 //!
 //! ## Quick Start
 //!
-//! This example shows how to use the recommended high-level, synchronous `SafeClient`.
+//! This example shows how to use the recommended high-level, asynchronous `SafeClient`.
 //!
 //! ```no_run
 //! use r4dcb08_lib::{
 //!     protocol::Address,
-//!     tokio_sync_safe_client::SafeClient,
+//!     tokio_async_safe_client::SafeClient,
 //! };
-//! use tokio_modbus::client::sync::tcp;
+//! use tokio_modbus::client::tcp;
 //! use tokio_modbus::Slave;
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // Connect to the device and create a stateful, safe client
 //!     let socket_addr = "192.168.1.100:502".parse()?;
-//!     let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default()))?;
-//!     let mut client = SafeClient::new(ctx);
+//!     let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default())).await?;
+//!     let client = SafeClient::new(ctx);
 //!
 //!     // Use the client to interact with the device
-//!     let temperatures = client.read_temperatures()?;
+//!     let temperatures = client.read_temperatures().await?;
 //!
 //!     println!("Successfully read temperatures. Current values: {}", temperatures);
 //!

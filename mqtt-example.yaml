@@ -1,0 +1,22 @@
+# MQTT telemetry publisher configuration for the R4DCB08.
+# The daemon only publishes readings; MQTT cannot be used to control the device.
+
+# Broker address (required).
+host: "localhost"
+port: 1883
+
+# Use rustls when connecting to a TLS-enabled broker.
+tls: false
+
+# Optional broker credentials.
+# username: "your_username"
+# password: "your_password"
+
+# Temperature readings remain on {topic}/CH0 through {topic}/CH7.
+topic: "r4dcb08/house/temperature"
+
+client_id: "r4dcb08-temperature-collector"
+
+# MQTT QoS: 0 (at most once), 1 (at least once), or 2 (exactly once).
+qos: 1
+keep_alive_secs: 30

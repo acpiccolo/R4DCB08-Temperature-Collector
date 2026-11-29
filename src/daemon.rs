@@ -1,106 +1,158 @@
 use anyhow::{Context, Result};
-use log::{debug, error, info, trace, warn};
-use r4dcb08_lib::tokio_sync_safe_client::SafeClient;
-use std::{
-    sync::{Arc, Condvar, Mutex},
-    time::Duration,
-};
+use log::{debug, error, info, warn};
+use r4dcb08_lib::tokio_async_safe_client::SafeClient;
+use rumqttc::{Event, Incoming};
+use std::time::Duration;
 
 use crate::{commandline, mqtt};
 
-pub fn run(
-    client: &mut SafeClient,
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+
+pub async fn run(
+    connection: &commandline::CliConnection,
     output: commandline::DaemonOutput,
     interval: Duration,
+    timeout: Duration,
 ) -> Result<()> {
     info!("Starting daemon mode: output={output:?}, interval={interval:?}");
 
-    let mut mqtt_publisher: Option<mqtt::MqttPublisher> = None;
-
-    if let commandline::DaemonOutput::Mqtt { config_file } = &output {
-        let config = mqtt::MqttConfig::load(config_file)
-            .with_context(|| format!("Failed to open MQTT config file at '{config_file}'"))?;
+    let (publisher, mqtt_task) = if let commandline::DaemonOutput::Mqtt { mqtt_config } = &output {
+        let config = mqtt::MqttConfig::load(mqtt_config)
+            .await
+            .with_context(|| format!("Failed to open MQTT config file at '{mqtt_config}'"))?;
         info!("Successfully loaded MQTT config: {config:?}");
-        let publisher =
-            mqtt::MqttPublisher::new(config).with_context(|| "Failed to create MQTT publisher")?;
-        info!("MQTT Publisher created successfully.");
-        mqtt_publisher = Some(publisher);
-    }
-
-    let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
-
-    if let Err(e) = ctrlc::set_handler({
-        let shutdown_pair = shutdown_pair.clone();
-        move || {
-            info!("Received shutdown signal. Stopping daemon gracefully...");
-            let (lock, cvar) = &*shutdown_pair;
-            if let Ok(mut shutdown) = lock.lock() {
-                *shutdown = true;
-                cvar.notify_all();
-            }
-        }
-    }) {
-        warn!("Failed to set Ctrl-C handler: {e}");
-    }
-
-    let (lock, cvar) = &*shutdown_pair;
-    let mut shutdown = lock.lock().unwrap();
-
-    while !*shutdown {
-        debug!("Daemon: Reading temperatures...");
-        match client.read_temperatures() {
-            Ok(temperatures) => {
-                trace!("Temperatures read: {temperatures:?}");
-                match &output {
-                    commandline::DaemonOutput::Console => {
-                        println!("Temperatures (°C): {}", temperatures);
-                    }
-                    commandline::DaemonOutput::Mqtt { .. } => {
-                        if let Some(publisher) = &mqtt_publisher {
-                            for (ch_idx, temp_val) in temperatures.iter().enumerate() {
-                                let fallback_topic;
-                                let channel_topic = match publisher.channel_topic(ch_idx) {
-                                    Some(topic_str) => topic_str,
-                                    None => {
-                                        fallback_topic =
-                                            format!("{}/CH{ch_idx}", publisher.topic());
-                                        &fallback_topic
-                                    }
-                                };
-                                let payload_str = temp_val.to_string();
-
-                                debug!(
-                                    "Publishing to MQTT: Topic='{channel_topic}', Payload='{payload_str}', QoS={}",
-                                    publisher.qos()
-                                );
-
-                                if let Err(e) = publisher.publish(channel_topic, &payload_str) {
-                                    error!(
-                                        "Failed to publish MQTT message to {channel_topic}: {e}."
-                                    );
-                                }
-                            }
-                        } else {
-                            warn!("MQTT output selected, but publisher is not initialized. Skipping publish.");
+        let (publisher, mut event_loop) = config
+            .create_client()
+            .context("Failed to create MQTT client")?;
+        let event_publisher = publisher.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match event_loop.poll().await {
+                    Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                        info!("Connected to MQTT broker");
+                        if let Err(error) =
+                            event_publisher.publish_daemon_availability("online").await
+                        {
+                            warn!("{error}");
                         }
+                        if let Err(error) = event_publisher
+                            .publish_hardware_availability("unknown")
+                            .await
+                        {
+                            warn!("{error}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!("MQTT connection unavailable: {error}; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
             }
-            Err(e) => {
-                error!("Daemon: Error reading temperatures: {e}");
+        });
+        (Some(publisher), Some(task))
+    } else {
+        (None, None)
+    };
+
+    let mut client: Option<SafeClient> = None;
+    let mut reconnect_delay = Duration::from_secs(1);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        if client.is_none() {
+            match crate::connect_context(connection, timeout).await {
+                Ok(context) => {
+                    client = Some(SafeClient::new(context));
+                }
+                Err(error) => {
+                    error!("Hardware connection failed: {error:#}");
+                    if let Some(publisher) = &publisher {
+                        if let Err(error) = publisher.publish_hardware_availability("false").await {
+                            warn!("{error}");
+                        }
+                    }
+                    tokio::select! {
+                        _ = &mut ctrl_c => break,
+                        _ = tokio::time::sleep(reconnect_delay) => {}
+                    }
+                    reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
+                    continue;
+                }
             }
         }
 
-        if *shutdown {
-            break;
+        debug!("Daemon: Reading temperatures...");
+        let result = tokio::time::timeout(
+            timeout,
+            client
+                .as_ref()
+                .expect("client was just connected")
+                .read_temperatures(),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(temperatures)) => {
+                reconnect_delay = Duration::from_secs(1);
+                if let Some(publisher) = &publisher {
+                    if let Err(error) = publisher.publish_hardware_availability("true").await {
+                        warn!("{error}");
+                    }
+                    if let Err(error) = publisher.publish_temperatures(&temperatures).await {
+                        error!("{error:#}");
+                    }
+                } else {
+                    println!("Temperatures (°C): {temperatures}");
+                }
+            }
+            Ok(Err(error)) => {
+                error!("Daemon: Error reading temperatures: {error}");
+                client = None;
+                if let Some(publisher) = &publisher {
+                    if let Err(error) = publisher.publish_hardware_availability("false").await {
+                        warn!("{error}");
+                    }
+                }
+            }
+            Err(_) => {
+                error!("Daemon: Timed out reading temperatures");
+                client = None;
+                if let Some(publisher) = &publisher {
+                    if let Err(error) = publisher.publish_hardware_availability("false").await {
+                        warn!("{error}");
+                    }
+                }
+            }
         }
 
-        let result = cvar.wait_timeout(shutdown, interval).unwrap();
-        shutdown = result.0;
+        let waiting = if client.is_some() {
+            interval
+        } else {
+            let delay = reconnect_delay;
+            reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
+            delay
+        };
+        tokio::select! {
+            _ = &mut ctrl_c => break,
+            _ = tokio::time::sleep(waiting) => {}
+        }
     }
 
-    if let Some(publisher) = mqtt_publisher {
-        publisher.disconnect();
+    if let Some(publisher) = publisher {
+        if let Err(error) = publisher.publish_daemon_availability("offline").await {
+            warn!("{error}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Err(error) = publisher.disconnect().await {
+            warn!("Failed to disconnect from MQTT broker cleanly: {error}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if let Some(task) = mqtt_task {
+        task.abort();
     }
 
     info!("Daemon stopped cleanly.");

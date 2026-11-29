@@ -1346,7 +1346,7 @@ mod tests {
     fn temperature_correction_channel_address() {
         assert_eq!(
             TemperatureCorrection::channel_address(Channel::try_from(0).unwrap()),
-            TemperatureCorrection::ADDRESS + 0
+            TemperatureCorrection::ADDRESS
         ); // 0x0008
         assert_eq!(
             TemperatureCorrection::channel_address(Channel::try_from(1).unwrap()),
@@ -1411,7 +1411,7 @@ mod tests {
 
     #[test]
     fn automatic_report_helpers() {
-        let report_10s = AutomaticReport::try_from(10).unwrap();
+        let report_10s = AutomaticReport::from(10);
         let report_disabled = AutomaticReport::DISABLED;
 
         assert_eq!(report_10s.as_secs(), 10);

@@ -18,24 +18,25 @@ required-features = ["bin-dependencies"]
 [features]
 default = ["bin-dependencies"]
 bin-dependencies = [
-    "safe-client-sync",
+    "safe-client-async",
     "serde",
-    "tokio-rtu-sync",
-    "tokio-tcp-sync",
+    "tokio-rtu",
+    "tokio-tcp",
+    "tokio/rt-multi-thread",
+    "tokio/macros",
+    "tokio/time",
+    "tokio/fs",
+    "tokio/signal",
     "dep:anyhow",
     "dep:log",
-    "dep:tokio-serial",
     "dep:clap-verbosity-flag",
     "dep:clap-num",
     "dep:flexi_logger",
     "dep:dialoguer",
     "dep:humantime",
-    "dep:paho-mqtt",
+    "dep:rumqttc-v4-next",
     "dep:yaml_serde",
     "clap/derive",
-    "rand",
-    "dep:humantime-serde",
-    "dep:ctrlc",
 ]
 tokio-rtu-sync = ["tokio-modbus/rtu-sync", "dep:tokio-serial"]
 tokio-rtu = ["tokio-modbus/rtu", "dep:tokio-serial"]
@@ -61,17 +62,14 @@ clap-num = { version = "1", optional = true }
 flexi_logger = { version = "0.32", optional = true }
 dialoguer = { version = "0.12", optional = true }
 humantime = { version = "2", optional = true }
-paho-mqtt = { version = "0.14", optional = true }
-rand = { version = "0.10", optional = true }
-ctrlc = { version = "3.4", optional = true }
-humantime-serde = { version = "1", optional = true }
+rumqttc-v4-next = { version = "0.34", default-features = false, features = ["use-rustls"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 assert_matches = "1"
 
 [package.metadata.cargo-machete]
-ignored = ["tokio", "humantime-serde"]
+ignored = ["tokio"]
 
 [package.metadata.docs.rs]
 all-features = true

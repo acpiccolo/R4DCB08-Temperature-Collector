@@ -33,8 +33,9 @@ bin-dependencies = [
     "dep:clap-num",
     "dep:flexi_logger",
     "dep:dialoguer",
-    "dep:humantime",
+    "dep:fundu",
     "dep:rumqttc-v4-next",
+    "dep:serde_json",
     "dep:yaml_serde",
     "clap/derive",
 ]
@@ -61,8 +62,9 @@ clap-verbosity-flag = { version = "3", optional = true }
 clap-num = { version = "1", optional = true }
 flexi_logger = { version = "0.32", optional = true }
 dialoguer = { version = "0.12", optional = true }
-humantime = { version = "2", optional = true }
+fundu = { version = "2", features = ["custom"], optional = true }
 rumqttc-v4-next = { version = "0.34", default-features = false, features = ["use-rustls"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

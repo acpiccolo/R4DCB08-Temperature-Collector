@@ -154,7 +154,8 @@ tempcol --help
   ```
 
 #### Daemon Mode
-Run continuously to poll for temperatures.
+Run continuously to poll for temperatures. The polling interval defaults to
+5 seconds and can be changed with `--poll-interval`.
 
 - **Log to Console:**
   ```sh
@@ -175,41 +176,49 @@ Run continuously to poll for temperatures.
   tempcol rtu --address 1 factory-reset
   ```
 
-### MQTT Configuration (mqtt.yaml & Environment Variables)
+### MQTT Configuration
 
-The daemon is a read-only telemetry publisher: it publishes temperature readings and does not subscribe to MQTT control topics. It uses the pure-Rust asynchronous `rumqttc-v4-next` MQTT 3.1.1 client with Tokio. The broker connection retries automatically; a broker outage does not stop the daemon.
+Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
+that file from the current directory unless `--mqtt-config <PATH>` is supplied.
+The example shows every shared setting. Invalid configuration is reported as an
+error. TLS uses Rustls, and the daemon keeps running if the broker is
+unavailable. The implementation uses the asynchronous `rumqttc-v4-next` client.
 
-**Path Specification:**
-- Use the `--mqtt-config <PATH>` option to specify the path to your MQTT configuration file. For example:
-  ```sh
-  tempcol tcp 192.168.0.222:502 daemon mqtt --mqtt-config /path/to/your/mqtt.yaml
-  ```
-- If the `--mqtt-config <PATH>` option is **not** provided, the application will attempt to load `mqtt.yaml` from the current working directory.
+The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
+optional `username` and `password`, `topic` (`r4dcb08`), `client_id`
+(`r4dcb08-temperature-collector`), `qos` (`0`, `1`, or `2`; default `0`), and
+`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
+`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
+`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
 
-If the selected configuration file cannot be read or parsed, the program exits with an error. Copy `mqtt-example.yaml` to `mqtt.yaml` and configure the broker:
+All five device daemons use the same retained MQTT contract:
 
-```yaml
-host: "localhost"
-port: 1883
-tls: false
-# username: "your_username"
-# password: "your_password"
-topic: "r4dcb08/house/temperature"
-client_id: "r4dcb08-temperature-collector"
-qos: 1
-keep_alive_secs: 30
+- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+  `offline` is also the MQTT Last Will.
+- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+  retained at QoS 1.
+- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
+  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
+  `values`.
+
+Example envelope shape (`values` contains device-specific readings):
+
+```json
+{
+  "schema_version": 1,
+  "device": "r4dcb08",
+  "timestamp_unix_ms": 1730000000000,
+  "values": {}
+}
 ```
 
-Supported fields are `host` (required), `port` (default `1883`), `tls` (default `false`, uses rustls), optional `username` and `password`, `topic` (default `r4dcb08`), `client_id`, `qos` (0, 1, or 2; default 0), and `keep_alive_secs` (default 30).
+#### Device-Specific MQTT Behavior
 
-On every successful broker connection, the daemon publishes retained `online` to `<topic>/availability` and retained `unknown` to `<topic>/r4dcb08_availability`. A retained QoS 1 Last Will publishes `offline` to `<topic>/availability` if the daemon disconnects unexpectedly; a clean shutdown also publishes `offline`. After a successful hardware query, `<topic>/r4dcb08_availability` becomes retained `true`. Connection or query failures set it to retained `false`, and hardware reconnection is retried with exponential backoff up to 30 seconds. When `<topic>/availability` is `offline`, treat the hardware availability value as stale: it may not reflect the device's current state.
-
-The telemetry topics remain `<topic>/CH0` through `<topic>/CH7`, with retained readings and the configured QoS. MQTT configuration overrides are:
-
-* `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`
-* `MQTT_USERNAME`, `MQTT_PASSWORD`
-* `MQTT_TOPIC`, `MQTT_CLIENT_ID`
-* `MQTT_QOS`, `MQTT_KEEP_ALIVE_SECS`
+The R4 `values` object contains the eight readings in `temperatures_c`. This
+read-only daemon does not subscribe to MQTT control topics. The old `<topic>/CH0`
+through `<topic>/CH7` and `<topic>/r4dcb08_availability` topics are no longer
+published; migrate consumers to `<topic>/state`. Hardware reconnection uses
+exponential backoff capped at 30 seconds.
 
 ## Library Usage
 

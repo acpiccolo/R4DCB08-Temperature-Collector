@@ -2,8 +2,44 @@ use crate::mqtt::MqttConfig;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
+use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use r4dcb08_lib::protocol as proto;
 use std::time::Duration;
+
+static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
+    std::sync::LazyLock::new(|| {
+        CustomDurationParser::builder()
+            .time_units(&[
+                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
+                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
+                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
+                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
+                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
+                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
+                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
+                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
+                CustomTimeUnit::new(
+                    Second,
+                    &["months", "month", "M"],
+                    Some(Multiplier(2_630_016, 0)),
+                ),
+                CustomTimeUnit::new(
+                    Second,
+                    &["years", "year", "yr", "yrs", "y"],
+                    Some(Multiplier(31_557_600, 0)),
+                ),
+            ])
+            .allow_time_unit_delimiter()
+            .parse_multiple(None)
+            .build()
+    });
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let parsed = DURATION_PARSER
+        .parse(s)
+        .map_err(|error| error.to_string())?;
+    Duration::try_from(parsed).map_err(|error| error.to_string())
+}
 
 fn default_device_name() -> String {
     if cfg!(target_os = "windows") {
@@ -117,7 +153,7 @@ pub enum CliCommands {
     #[clap(verbatim_doc_comment)]
     Daemon {
         /// Interval for fetching temperatures (e.g., "10s", "1m")
-        #[arg(value_parser = humantime::parse_duration, short, long, default_value = "2sec", verbatim_doc_comment)]
+        #[arg(value_parser = parse_duration, short, long, default_value = "5sec", verbatim_doc_comment)]
         poll_interval: Duration,
 
         /// Specifies the output.
@@ -225,13 +261,36 @@ pub struct CliArgs {
 
     /// Modbus I/O timeout for read/write operations.
     /// Examples: "1s", "500ms".
-    #[arg(global = true, long, default_value = "200ms", value_parser = humantime::parse_duration, verbatim_doc_comment)]
+    #[arg(global = true, long, default_value = "200ms", value_parser = parse_duration, verbatim_doc_comment)]
     pub timeout: Duration,
 
     /// Minimum delay between multiple Modbus commands sent to the same device.
     /// Important for Modbus RTU, especially with USB-to-RS485 converters that need time
     /// to switch between transmitting (TX) and receiving (RX) modes.
     /// Examples: "50ms", "100ms".
-    #[arg(global = true, long, default_value = "50ms", value_parser = humantime::parse_duration, verbatim_doc_comment)]
+    #[arg(global = true, long, default_value = "50ms", value_parser = parse_duration, verbatim_doc_comment)]
     pub delay: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_duration_units_and_compounds() {
+        assert_eq!(parse_duration("5sec").unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            parse_duration("2s 500ms").unwrap(),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(parse_duration("2h30m").unwrap(), Duration::from_secs(9000));
+        assert_eq!(
+            parse_duration("1month").unwrap(),
+            Duration::from_secs(2_630_016)
+        );
+        assert_eq!(
+            parse_duration("1year").unwrap(),
+            Duration::from_secs(31_557_600)
+        );
+    }
 }

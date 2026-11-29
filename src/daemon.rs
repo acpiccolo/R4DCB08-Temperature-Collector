@@ -14,6 +14,10 @@ pub async fn run(
     interval: Duration,
     timeout: Duration,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !interval.is_zero(),
+        "Polling interval must be greater than zero"
+    );
     info!("Starting daemon mode: output={output:?}, interval={interval:?}");
 
     let (publisher, mqtt_task) = if let commandline::DaemonOutput::Mqtt { mqtt_config } = &output {
@@ -69,7 +73,8 @@ pub async fn run(
                 Err(error) => {
                     error!("Hardware connection failed: {error:#}");
                     if let Some(publisher) = &publisher {
-                        if let Err(error) = publisher.publish_hardware_availability("false").await {
+                        if let Err(error) = publisher.publish_hardware_availability("offline").await
+                        {
                             warn!("{error}");
                         }
                     }
@@ -97,7 +102,7 @@ pub async fn run(
             Ok(Ok(temperatures)) => {
                 reconnect_delay = Duration::from_secs(1);
                 if let Some(publisher) = &publisher {
-                    if let Err(error) = publisher.publish_hardware_availability("true").await {
+                    if let Err(error) = publisher.publish_hardware_availability("online").await {
                         warn!("{error}");
                     }
                     if let Err(error) = publisher.publish_temperatures(&temperatures).await {
@@ -111,7 +116,7 @@ pub async fn run(
                 error!("Daemon: Error reading temperatures: {error}");
                 client = None;
                 if let Some(publisher) = &publisher {
-                    if let Err(error) = publisher.publish_hardware_availability("false").await {
+                    if let Err(error) = publisher.publish_hardware_availability("offline").await {
                         warn!("{error}");
                     }
                 }
@@ -120,7 +125,7 @@ pub async fn run(
                 error!("Daemon: Timed out reading temperatures");
                 client = None;
                 if let Some(publisher) = &publisher {
-                    if let Err(error) = publisher.publish_hardware_availability("false").await {
+                    if let Err(error) = publisher.publish_hardware_availability("offline").await {
                         warn!("{error}");
                     }
                 }

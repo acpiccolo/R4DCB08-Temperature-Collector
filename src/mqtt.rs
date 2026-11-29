@@ -1,12 +1,16 @@
 use anyhow::{bail, Context, Result};
 use rumqttc::{AsyncClient, EventLoop, LastWill, MqttOptions, PublishOptions, QoS, Transport};
 use serde::Deserialize;
-use std::fmt;
+use std::{
+    fmt,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-const HARDWARE_NAME: &str = "r4dcb08";
+const DEVICE_NAME: &str = "r4dcb08";
 
 #[derive(Deserialize, Clone)]
 pub struct MqttConfig {
+    #[serde(default = "default_host")]
     host: String,
     #[serde(default = "default_port")]
     port: u16,
@@ -22,6 +26,10 @@ pub struct MqttConfig {
     qos: u8,
     #[serde(default = "default_keep_alive_secs")]
     keep_alive_secs: u16,
+}
+
+fn default_host() -> String {
+    "localhost".into()
 }
 
 impl fmt::Debug for MqttConfig {
@@ -100,6 +108,27 @@ impl MqttConfig {
         override_from_env("MQTT_QOS", &mut config.qos)?;
         override_from_env("MQTT_KEEP_ALIVE_SECS", &mut config.keep_alive_secs)?;
 
+        if config.host.trim().is_empty() {
+            bail!("MQTT host must not be empty");
+        }
+        if config.port == 0 {
+            bail!("MQTT port must be greater than zero");
+        }
+        if config.topic.trim().is_empty()
+            || config.topic.contains('+')
+            || config.topic.contains('#')
+        {
+            bail!("MQTT topic must be non-empty and cannot contain wildcards");
+        }
+        if config.client_id.trim().is_empty() {
+            bail!("MQTT client_id must not be empty");
+        }
+        if config.keep_alive_secs == 0 {
+            bail!("MQTT_KEEP_ALIVE_SECS must be greater than zero");
+        }
+        if config.username.is_none() && config.password.is_some() {
+            bail!("MQTT password requires a username");
+        }
         if config.qos > 2 {
             bail!("MQTT QoS must be 0, 1, or 2");
         }
@@ -180,7 +209,7 @@ impl MqttPublisher {
     }
 
     pub fn hardware_availability_topic(&self) -> String {
-        format!("{}/{}_availability", self.topic, HARDWARE_NAME)
+        format!("{}/device/availability", self.topic)
     }
 
     pub async fn publish_hardware_availability(&self, status: &str) -> Result<()> {
@@ -198,17 +227,55 @@ impl MqttPublisher {
         &self,
         temperatures: &r4dcb08_lib::protocol::Temperatures,
     ) -> Result<()> {
-        for (channel, temperature) in temperatures.iter().enumerate() {
-            let topic = format!("{}/CH{channel}", self.topic);
-            self.client
-                .publish(
-                    topic,
-                    temperature.to_string(),
-                    PublishOptions::new(self.qos).retained(),
-                )
-                .await
-                .with_context(|| format!("Failed to publish temperature for channel {channel}"))?;
-        }
-        Ok(())
+        let values = serde_json::json!({
+            "temperatures_c": serde_json::to_value(temperatures)
+                .context("Cannot serialize temperature readings")?,
+        });
+        let payload = state_payload(DEVICE_NAME, values)?;
+        self.client
+            .publish(
+                format!("{}/state", self.topic),
+                payload,
+                PublishOptions::new(self.qos).retained(),
+            )
+            .await
+            .context("Failed to publish R4DCB08 state")
+    }
+}
+
+fn state_payload(device: &str, values: serde_json::Value) -> Result<String> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("System clock is before the Unix epoch")?
+        .as_millis() as u64;
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "device": device,
+        "timestamp_unix_ms": timestamp,
+        "values": values,
+    })
+    .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mqtt_config_defaults_and_shared_state_shape_are_stable() {
+        let config: MqttConfig = yaml_serde::from_str("").unwrap();
+        assert_eq!(config.host, "localhost");
+        assert_eq!(config.port, 1883);
+        assert_eq!(config.topic, "r4dcb08");
+        assert_eq!(config.qos, 0);
+        assert_eq!(config.keep_alive_secs, 30);
+
+        let payload =
+            state_payload("r4dcb08", serde_json::json!({"temperatures_c": [21.5]})).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["device"], "r4dcb08");
+        assert!(value["timestamp_unix_ms"].is_u64());
+        assert_eq!(value["values"]["temperatures_c"][0], 21.5);
     }
 }

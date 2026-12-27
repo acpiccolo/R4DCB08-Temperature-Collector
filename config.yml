@@ -3,9 +3,9 @@
 connection:
   # "serial" for RS485, or "tcp" for a Modbus TCP gateway.
   mode: serial
-  # Modbus operation timeout; must be greater than zero.
+  # Operation timeout; must be greater than zero.
   timeout: 200ms
-  # Delay between Modbus requests. Serial mode enforces the protocol minimum.
+  # Delay between requests. Serial mode enforces the protocol minimum.
   delay: 50ms
   tcp:
     # Socket address in host:port form.
@@ -17,10 +17,10 @@ connection:
     # Uncomment exactly one only to use a different device:
     # device: /dev/ttyUSB0
     # device: COM1
-    # Supported rates: 1200, 2400, 4800, 9600, or 19200.
-    baud_rate: 9600
     # Modbus slave ID; valid range: 1..=247.
     address: 1
+    # Supported rates: 1200, 2400, 4800, 9600, or 19200.
+    baud_rate: 9600
 
 daemon:
   # Poll interval; valid range: 1s..=24h.
@@ -29,7 +29,7 @@ daemon:
 output:
   # Daemon output destination: "console" or "mqtt".
   mode: console
-  # Output encoding: "json" or individual values/topics.
+  # Output encoding: "json" or "individual" values/topics.
   format: json
 
 mqtt:
@@ -50,8 +50,18 @@ mqtt:
   qos: 0
   # Keep-alive; valid range: whole seconds from 1s to 65535s.
   keep_alive: 30s
+  # Permit daemon interval/read-now commands.
+  allow_daemon_control: false
+
+# MQTT topics:
+# - <topic>/daemon_state and <topic>/device_state: retained availability.
+# - <topic>/telemetry: retained JSON state; individual format publishes leaves
+#   below <topic>/telemetry/temperatures_c/.
+# - <topic>/command/daemon/: poll interval and immediate-read commands when
+#   allow_daemon_control is enabled.
+# - <topic>/command/result: result for accepted or rejected commands.
 
 # MQTT settings can also be overridden with MQTT_HOST, MQTT_PORT, MQTT_TLS,
 # MQTT_USERNAME, MQTT_PASSWORD, MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS,
-# MQTT_KEEP_ALIVE, and MQTT_KEEP_ALIVE_SECS.
-# MQTT control commands are not supported for R4DCB08.
+# MQTT_KEEP_ALIVE, MQTT_KEEP_ALIVE_SECS, and MQTT_ALLOW_DAEMON_CONTROL.
+# R4DCB08 device-setting commands are not supported over MQTT.

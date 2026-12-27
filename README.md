@@ -4,7 +4,7 @@
 [![CI](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/acpiccolo/R4DCB08-Temperature-Collector/blob/main/LICENSE-APACHE)
 [![CI](https://img.shields.io/badge/Conventional%20Commits-1.0.0-yellow.svg)](https://conventionalcommits.org)
 
-# R4DCB08 Temperature Collector
+# R4DCB08 Modbus Library and Tool
 
 This Rust project enables communication with an **R4DCB08 temperature collector** using **Modbus RTU/TCP** from the command line.
 
@@ -13,9 +13,11 @@ The `tempcol` CLI uses Tokio's asynchronous Modbus clients for TCP and serial/RT
 ## Table of Contents
 - [Hardware Requirements](#hardware-requirements)
 - [Technical Documentation](#technical-documentation)
-- [Technical Specifications](#technical-specifications-r4dcb08)
+- [Technical Specifications](#technical-specifications)
 - [Installation & Compilation](#installation--compilation)
+- [Configuration](#configuration)
 - [Command-Line Usage](#command-line-usage)
+- [Operating-System Service](#operating-system-service)
 - [Library Usage](#library-usage)
 - [Cargo Features](#cargo-features)
 - [License](#license)
@@ -33,7 +35,7 @@ For more detailed information, please refer to the official datasheets available
 - [`R4DCB08_description.pdf`](./docs/R4DCB08_description.pdf)
 - [`R4DCB08_modbus_rtu_protocol.pdf`](./docs/R4DCB08_modbus_rtu_protocol.pdf)
 
-## Technical Specifications R4DCB08
+## Technical Specifications
 | Feature | Details |
 |---------|---------|
 | **Operating Voltage** | 6-24V DC |
@@ -51,7 +53,7 @@ Ensure you have the following dependencies installed before proceeding:
 - **Rust and Cargo**: Install via [rustup](https://rustup.rs/)
 - **Git**: To clone the repository
 
-### **Building from Source**
+### Building from Source
 1. **Clone the repository**:
    ```sh
    git clone https://github.com/acpiccolo/R4DCB08-Temperature-Collector.git
@@ -71,11 +73,45 @@ Ensure you have the following dependencies installed before proceeding:
    ```
    This installs `tempcol` to `$HOME/.cargo/bin`, making it accessible from anywhere.
 
+## Configuration
+
+Configuration is provided by the tracked [`config.yml`](./config.yml) and contains
+`connection`, `daemon`, `output`, and `mqtt` sections. Use `--config <PATH>` or
+`-c <PATH>` to select another file. CLI options override values in the file.
+Invalid configuration is reported as an error. TLS uses Rustls, and the daemon
+keeps running if the broker is unavailable.
+
+### config.yml Reference
+
+| Section | Keys | Defaults |
+|---|---|---|
+| `connection` | `mode`, `timeout`, `delay`, `tcp.address`, `tcp.slave`, `serial.device`, `serial.address`, `serial.baud_rate` | `mode: serial`, `timeout: 200ms`, `delay: 50ms`, `tcp.address: 127.0.0.1:502`, `tcp.slave: 1`, `/dev/ttyUSB0` (Linux) or `COM1` (Windows), `serial.address: 1`, `serial.baud_rate: 9600` |
+| `daemon` | `poll_interval` | `5s` (valid range: `1s..=24h`) |
+| `output` | `mode`, `format` | `mode: console`, `format: json` |
+| `mqtt` | `host`, `port`, `tls`, `username`, `password`, `topic`, `client_id`, `qos`, `keep_alive`, `allow_daemon_control` | `localhost`, `1883`, `false`, none, `r4dcb08/house/temperature`, `r4dcb08-temperature-collector`, `0`, `30s`, `false` |
+
+Supported serial baud rates are 1200, 2400, 4800, 9600, and 19200. Modbus slave
+IDs range from 1 to 247. `allow_control` must remain `false` because R4DCB08
+device-setting commands are not supported over MQTT.
+
+### Environment Overrides
+
+MQTT settings can be overridden with `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`,
+`MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`,
+`MQTT_KEEP_ALIVE`, `MQTT_KEEP_ALIVE_SECS`, and `MQTT_ALLOW_DAEMON_CONTROL`.
+`MQTT_KEEP_ALIVE_SECS` remains a backward-compatible seconds-only override.
+Services use the saved config file and do not inherit the environment of the
+shell that installed them.
+
 ## Command-Line Usage
 
-This tool provides a range of commands for device discovery, configuration, and data acquisition.
+This tool provides a range of commands for device discovery, configuration, and
+data acquisition. It loads `config.yml` from the current directory by default.
+Running `tempcol` without a connection subcommand starts the daemon using the
+configured connection, output mode, and format. To list all available commands
+and their options, run `tempcol --help`.
 
-### Connection Types
+### Connection Methods
 You can connect to the temperature collector via Modbus RTU (serial) or TCP.
 
 - **RTU (Serial):**
@@ -84,151 +120,163 @@ You can connect to the temperature collector via Modbus RTU (serial) or TCP.
   ```
 - **TCP:**
   ```sh
-  tempcol tcp 192.168.0.222:502 --slave 1 <COMMAND>
+  tempcol tcp --address 192.168.0.222:502 --slave 1 <COMMAND>
   ```
 
-### Global Options
-These options can be used with any command:
-- `--timeout <DURATION>`: Sets the I/O timeout for Modbus operations (e.g., `500ms`, `1s`). Default: `200ms`.
-- `--delay <DURATION>`: Specifies a minimum delay between Modbus commands. Crucial for some USB-to-RS485 converters. Default: `50ms`.
+Global options:
+- `--config <PATH>`: Path to the configuration file (default: `config.yml`).
+- `--timeout <DURATION>`: Modbus I/O timeout (e.g., `500ms`, `1s`; default: `200ms`).
+- `--delay <DURATION>`: Minimum delay between Modbus commands (default: `50ms`).
+- `--no-json`: Print console output as text.
+- `-v`/`-vv`/`-vvv`: Increase log verbosity.
 
 ### Available Commands
 
-#### Help
-To see a full list of commands and options:
-```sh
-tempcol --help
-```
-
-#### Device Discovery
-- **Scan for Devices:** Detects connected R4DCB08 devices on the configured serial bus or TCP endpoint.
+- **Scan (`scan`):** Detect connected modules on the configured serial bus or TCP endpoint (see below).
+- **Query Address (`query-address`):** Find the address of a single connected device.
   ```sh
-  # Scan the serial bus through all supported baud rates
-  tempcol serial scan --device /dev/ttyUSB0
-
-  # Scan a TCP endpoint up to address 42 without confirmation
-  tempcol tcp 192.168.0.222:502 scan --max-address 42 --force
-  ```
-- **Query RTU Address:** Finds the address of a single connected device.
-  ```sh
-  # Ensure only one device is connected on the bus
   tempcol serial query-address
   ```
-
-#### Read Commands
-- **Read Temperatures:** Reads all 8 temperature sensor channels.
+- **Read Temperatures (`read`):** Read all 8 temperature sensor channels.
   ```sh
-  tempcol tcp <IP:PORT> read
+  tempcol tcp --address 192.168.0.222:502 read
   ```
-- **Read Temperature Corrections:** Shows the correction values for all channels.
+- **Read Corrections (`read-correction`):** Show correction values for all channels.
   ```sh
   tempcol serial --address 1 read-correction
   ```
-- **Read Baud Rate:** Displays the device's configured baud rate.
+- **Read Baud Rate (`read-baud-rate`):** Display the configured baud rate.
   ```sh
   tempcol serial --address 1 read-baud-rate
   ```
-- **Read Auto-Report Interval:** Shows the automatic reporting interval.
+- **Read Auto-Report (`read-automatic-report`):** Show the automatic reporting interval.
   ```sh
   tempcol serial --address 1 read-automatic-report
   ```
-- **Read All:** Reads all primary device values at once.
+- **Read All (`read-all`):** Read all primary device values.
   ```sh
   tempcol serial --address 1 read-all
   ```
-
-#### Set Commands
-- **Set Temperature Correction:** Applies a calibration offset to a sensor.
+- **Set Correction (`set-correction <CHANNEL> <VALUE>`):** Set a calibration offset.
   ```sh
-  # Set channel 0 correction to -1.5°C
   tempcol serial --address 1 set-correction 0 -1.5
   ```
-- **Set Baud Rate:** Changes the device's baud rate (requires power cycle).
+- **Set Baud Rate (`set-baud-rate <RATE>`):** Change the baud rate (requires power cycle).
   ```sh
   tempcol serial --address 1 set-baud-rate 19200
   ```
-- **Set Device Address:** Assigns a new Modbus RTU address (1-247).
+- **Set Address (`set-address <ADDRESS>`):** Assign a new Modbus RTU address (1-247).
   ```sh
   tempcol serial --address 1 set-address 2
   ```
-- **Set Auto-Report Interval:** Configures the automatic reporting time (0 to disable).
+- **Set Auto-Report (`set-automatic-report <SECONDS>`):** Configure automatic reporting (0 disables).
   ```sh
-  # Set to report every 30 seconds
   tempcol serial --address 1 set-automatic-report 30
   ```
-
-#### Daemon Mode
-Run continuously to poll for temperatures. Daemon defaults come from `config.yml`
-and can be overridden with `--poll-interval`, `--format`, and `--output-mode`.
-
-- **Log to Console:**
+- **Factory Reset (`factory-reset`):** Restore factory defaults (requires power cycle).
   ```sh
-  # Poll every 5 seconds and print to console
-  tempcol serial --address 1 daemon --poll-interval 5s --output-mode console
-  ```
-- **Publish to MQTT:**
-  ```sh
-  # Poll and publish to an MQTT broker
-  tempcol tcp <IP:PORT> daemon --output-mode mqtt
-  ```
-
-The tool loads `config.yml` from the current directory by default. Use
-`--config <PATH>` to select another configuration file.
-
-Use `--format json` or `--format individual` to select JSON or individual
-values. MQTT individual mode publishes the eight retained channels under
-`<topic>/CH0` through `<topic>/CH7`.
-
-#### Other Commands
-- **Factory Reset:** Resets the device to its default settings (requires power cycle).
-  ```sh
-  # Warning: This is irreversible
   tempcol serial --address 1 factory-reset
   ```
 
-### Configuration
+### Scanning
 
-Configuration is provided by the tracked [`config.yml`](./config.yml). The file
-contains `connection`, `daemon`, `output`, and `mqtt` sections. Invalid
-configuration is reported as an error. TLS uses Rustls, and the daemon keeps
-running if the broker is unavailable. The implementation uses the asynchronous
-`rumqttc-v4-next` client.
+The scan probes the configured serial bus or TCP endpoint, checking the
+configured baud rate and address first, then the broadcast address and the
+remaining address range up to `--max-address` (default: 247). Serial scans also
+try all supported baud rates. Confirm that only one module is connected, or
+use `--force` to skip the prompt:
 
-The shared MQTT settings are `host` (`localhost`), `port` (`1883`), `tls`
-(`false`), optional `username` and `password`, `topic`
-(`r4dcb08/house/temperature`), `client_id`
-(`r4dcb08-temperature-collector`), `qos` (`0`, `1`, or `2`; default `0`), and
-`keep_alive` (`30s`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
-`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
-`MQTT_QOS`, `MQTT_KEEP_ALIVE`, and `MQTT_KEEP_ALIVE_SECS`.
+```sh
+tempcol serial scan --device /dev/ttyUSB0
+tempcol tcp --address 192.168.0.222:502 scan --max-address 42 --force
+```
 
-All five device daemons use the same retained MQTT availability topics. When
-JSON format is selected, they publish the shared retained state envelope:
+### Daemon Mode and MQTT
 
-- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+Run continuously to poll for temperatures. Daemon defaults come from `config.yml`
+and can be overridden with `--poll-interval`, `--format`, and `--output-mode`.
+
+```sh
+tempcol serial --address 1 daemon --poll-interval 5s --output-mode console
+tempcol tcp --address 192.168.0.222:502 daemon --output-mode mqtt
+```
+
+Use `--format json` or `--format individual` to select JSON or individual
+values. `--no-json` selects individual output for console mode. Hardware
+reconnection uses exponential backoff capped at 30 seconds.
+
+#### MQTT Topic Contract
+
+The daemon uses the shared MQTT topics:
+
+- `<topic>/daemon_state`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
-- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+- `<topic>/device_state`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
-- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
-  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
-  `values`.
+- `<topic>/daemon_config/poll_interval_secs`: current effective poll interval
+  in seconds, retained at QoS 1.
+- `<topic>/telemetry`: retained JSON envelope when `format: json` is selected.
+- `<topic>/telemetry/<field>`: individual measurement when `format: individual`
+  is selected; individual values are not retained.
+- `<topic>/command/daemon/`: daemon controls when `allow_daemon_control` is
+  enabled.
+- `<topic>/command/result`: JSON command result.
 
-Example envelope shape (`values` contains device-specific readings):
+The JSON envelope uses the shared `TelemetryEnvelope<T>` type and contains
+device-specific readings in `values`:
 
 ```json
 {
   "device": "r4dcb08",
   "timestamp_unix_ms": 1730000000000,
-  "values": {}
+  "values": {
+    "temperatures_c": [21.5, 22.0, -3.5, 0.0, 100.0, 21.4, 21.6, 21.7]
+  }
 }
 ```
 
+The public library exposes `R4dcb08Snapshot` for this payload and
+`R4dcb08TelemetryEnvelope` for deserializing the complete MQTT envelope.
+
 #### Device-Specific MQTT Behavior
 
-The R4 `values` object contains the eight readings in `temperatures_c`. This
-read-only daemon does not subscribe to MQTT control topics. JSON mode publishes
-the values to `<topic>/state`; individual mode publishes each channel on its
-own topic. Hardware reconnection uses exponential backoff capped at 30 seconds.
+The `values` object contains the eight readings in `temperatures_c`. Individual
+mode publishes each channel below `<topic>/telemetry/temperatures_c/`. This
+read-only daemon does not support device-setting commands; `allow_control` must
+remain `false`. Only shared daemon controls are available.
+
+#### Daemon Control Commands
+
+Daemon control is opt-in with `allow_daemon_control: true` (default: `false`).
+When enabled, the daemon subscribes to `<topic>/command/daemon/#`:
+
+- `<topic>/command/daemon/poll_interval_secs/set`: plain integer seconds or
+  JSON `{"seconds": 30, "request_id": "poll-1"}`; valid values are 1 second
+  through 24 hours.
+- `<topic>/command/daemon/read_now`: an empty payload or JSON object such as
+  `{"request_id": "read-1"}` requests an immediate read.
+
+Results are published to `<topic>/command/result`; read requests receive
+`accepted`, while interval changes receive `applied`. Retained command messages
+are ignored.
+
+## Operating-System Service
+
+The shared service manager supports `service install`, `uninstall`, `start`,
+`stop`, `status`, and `list`. For example:
+
+```sh
+tempcol --config /etc/r4dcb08/config.yml service install --run-as tempcol
+tempcol service status
+```
+
+Service scope defaults to `system`; system-wide installation requires an
+explicit non-root account with `--run-as`. Use `--scope user` for a user
+service. Installing a service uses the selected configuration file and its
+directory as the service working directory. `tempcol` services launch the
+command-line tool with `serial daemon --output-mode mqtt`, so the serial
+connection settings in the selected configuration file are used at startup.
+`service status` without `--name` lists matching instances.
 
 ## Library Usage
 
@@ -242,7 +290,7 @@ Here's a quick example of how to use the synchronous `SafeClient` to read temper
 
 First, add the required dependencies to your project:
 ```sh
-cargo add R4DCB08@0.3 --no-default-features --features "tokio-tcp-sync,safe-client-sync,serde"
+cargo add R4DCB08@0.4 --no-default-features --features "tokio-tcp-sync,safe-client-sync,serde"
 cargo add tokio-modbus@0.16
 cargo add tokio@1 --features full
 ```
@@ -272,7 +320,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For asynchronous examples and low-level functions, please refer to the full library documentation.
+### Quick Start: Asynchronous Client
+
+```rust
+use r4dcb08_lib::{
+    protocol::Address,
+    tokio_async_safe_client::SafeClient,
+};
+use tokio_modbus::client::tcp;
+use tokio_modbus::Slave;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket_addr = "192.168.1.100:502".parse()?;
+    let ctx = tcp::connect_slave(socket_addr, Slave(*Address::default())).await?;
+    let client = SafeClient::new(ctx);
+
+    let temperatures = client.read_temperatures().await?;
+    println!("Successfully read temperatures. Current values: {}", temperatures);
+
+    Ok(())
+}
+```
+
+For more advanced use cases, the library also provides low-level, stateless functions in the `r4dcb08_lib::tokio_sync` and `r4dcb08_lib::tokio_async` modules.
 
 ## Cargo Features
 
@@ -292,6 +363,7 @@ This crate uses a feature-based system to minimize dependencies. When using it a
 
 ### Utility Features
 - **`serde`**: Implements `serde::Serialize` and `serde::Deserialize` for protocol structs.
+- **`telemetry`**: Exposes the public `telemetry` module with MQTT payload types without daemon dependencies.
 - **`bin-dependencies`**: All features required to build the `tempcol` binary.
 
 ## License

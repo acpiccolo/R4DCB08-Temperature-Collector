@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use device_daemon_core::{
-    minimum_modbus_rtu_delay,
+    minimum_modbus_rtu_delay, modbus,
     scan::{
         self, AddressPlan, ConfigureResult, FlowControl, Parity, ScanProfile, SerialProbe,
         SerialSettings,
@@ -9,7 +9,7 @@ use device_daemon_core::{
     tcp_scan::{self, TcpProbe, TcpScanProfile},
 };
 use r4dcb08_lib::{protocol as proto, tokio_async::R4DCB08};
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 use tokio_modbus::{client::Context as ModbusContext, prelude::SlaveContext, Slave};
 
 use crate::config::ResolvedConnection;
@@ -41,6 +41,7 @@ pub async fn run(
             device,
             baud_rate,
             address,
+            ..
         } => {
             if !confirm_single_device(force, "RS485 bus").await? {
                 println!("Serial scan aborted.");
@@ -71,13 +72,7 @@ async fn scan_tcp(
     timeout: Duration,
     delay: Duration,
 ) -> Result<()> {
-    let context = tokio::time::timeout(
-        timeout,
-        tokio_modbus::client::tcp::connect_slave(socket_addr, Slave(*default_address)),
-    )
-    .await
-    .context("Timed out connecting to the TCP endpoint for scanning")?
-    .with_context(|| format!("Cannot connect to TCP endpoint {socket_addr}"))?;
+    let context = modbus::connect_tcp(socket_addr, *default_address, timeout).await?;
     let profile = TcpScanProfile {
         default_address: Some(*default_address),
         broadcast_address: None,
@@ -130,11 +125,13 @@ async fn scan_serial(
     let profile = ScanProfile {
         default_serial,
         supported_serial,
-        addresses: AddressPlan {
-            default: Some(*default_address),
-            broadcast: Some(*proto::Address::BROADCAST),
-            addresses: (proto::Address::MIN..=max_address).collect(),
-        },
+        addresses: AddressPlan::from_range(
+            proto::Address::MIN,
+            max_address,
+            Some(*default_address),
+            Some(*proto::Address::BROADCAST),
+            &[],
+        ),
         operation_timeout: timeout,
         delay_between_probes: delay.max(minimum_delay),
         stop_after_first_match: true,
@@ -175,10 +172,7 @@ impl TcpProbe for R4TcpProbe {
     type Match = proto::Address;
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         self.context.set_slave(Slave(address));
         match R4DCB08::read_address(&mut self.context).await {
             Ok(device_address) => {
@@ -187,7 +181,7 @@ impl TcpProbe for R4TcpProbe {
             }
             Err(error) => {
                 log::debug!("No R4DCB08 response at TCP address {address}: {error}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -208,37 +202,8 @@ impl SerialProbe for R4SerialProbe {
         if !supported_serial_settings(settings) {
             return Ok(ConfigureResult::Unsupported);
         }
-        let builder = tokio_serial::new(&self.device, settings.baud_rate)
-            .data_bits(tokio_serial::DataBits::Eight)
-            .parity(tokio_serial::Parity::None)
-            .stop_bits(tokio_serial::StopBits::One)
-            .flow_control(tokio_serial::FlowControl::None);
-        let device = self.device.clone();
-        let serial =
-            tokio::task::spawn_blocking(move || tokio_serial::SerialStream::open(&builder))
-                .await
-                .context("Failed while opening the serial scan device")?;
-        let serial = match serial {
-            Ok(serial) => serial,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    tokio_serial::ErrorKind::InvalidInput
-                        | tokio_serial::ErrorKind::Io(
-                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                        )
-                ) =>
-            {
-                log::debug!(
-                    "Serial adapter does not support {} baud settings: {error}",
-                    settings.baud_rate
-                );
-                return Ok(ConfigureResult::Unsupported);
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Cannot open serial scan device {device}"));
-            }
+        let Some(serial) = scan::open_serial_port(&self.device, settings).await? else {
+            return Ok(ConfigureResult::Unsupported);
         };
         self.context = Some(tokio_modbus::client::rtu::attach_slave(
             serial,
@@ -248,10 +213,7 @@ impl SerialProbe for R4SerialProbe {
     }
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         let context = self
             .context
             .as_mut()
@@ -264,7 +226,7 @@ impl SerialProbe for R4SerialProbe {
             }
             Err(error) => {
                 log::debug!("No R4DCB08 response at serial address {address}: {error}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -279,12 +241,6 @@ fn supported_serial_settings(settings: SerialSettings) -> bool {
         && proto::BaudRate::try_from(settings.baud_rate as u16).is_ok()
 }
 
-const fn serial_settings(baud_rate: proto::BaudRate) -> SerialSettings {
-    SerialSettings {
-        baud_rate: baud_rate as u32,
-        data_bits: 8,
-        parity: Parity::None,
-        stop_bits: 1,
-        flow_control: FlowControl::None,
-    }
+pub(crate) fn serial_settings(baud_rate: proto::BaudRate) -> SerialSettings {
+    SerialSettings::new(baud_rate as u32, Parity::None, 1)
 }

@@ -1,47 +1,12 @@
 use crate::config::DEFAULT_CONFIG_FILE;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use clap_verbosity_flag::{Verbosity, WarnLevel};
+use clap_verbosity_flag::{InfoLevel, Verbosity};
+pub use device_daemon_core::duration::parse_duration;
 pub use device_daemon_core::service_cli::ServiceAction;
 pub use device_daemon_core::{OutputFormat, OutputMode};
-use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use r4dcb08_lib::protocol as proto;
-use std::time::Duration;
-
-static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
-    std::sync::LazyLock::new(|| {
-        CustomDurationParser::builder()
-            .time_units(&[
-                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
-                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
-                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
-                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
-                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
-                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
-                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
-                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
-                CustomTimeUnit::new(
-                    Second,
-                    &["months", "month", "M"],
-                    Some(Multiplier(2_630_016, 0)),
-                ),
-                CustomTimeUnit::new(
-                    Second,
-                    &["years", "year", "yr", "yrs", "y"],
-                    Some(Multiplier(31_557_600, 0)),
-                ),
-            ])
-            .allow_time_unit_delimiter()
-            .parse_multiple(None)
-            .build()
-    });
-
-fn parse_duration(s: &str) -> Result<Duration, String> {
-    let parsed = DURATION_PARSER
-        .parse(s)
-        .map_err(|error| error.to_string())?;
-    Duration::try_from(parsed).map_err(|error| error.to_string())
-}
+use std::{path::PathBuf, time::Duration};
 
 fn parse_channel(s: &str) -> Result<proto::Channel, String> {
     let channel_num =
@@ -77,7 +42,7 @@ fn parse_degree_celsius(s: &str) -> Result<proto::Temperature, String> {
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum CliConnection {
+pub enum Connection {
     /// Connect to a temperature collector via Modbus TCP.
     Tcp {
         /// The IP address or hostname and port of the Modbus TCP device; defaults to config.yml.
@@ -91,7 +56,7 @@ pub enum CliConnection {
 
         /// TCP-specific commands for the connected device.
         #[command(subcommand)]
-        command: Option<CliCommands>,
+        command: Option<Commands>,
     },
     /// Connect via Modbus RTU over a serial port.
     Serial {
@@ -113,7 +78,7 @@ pub enum CliConnection {
 
         /// RTU-specific commands for the connected device.
         #[command(subcommand)]
-        command: Option<CliCommands>,
+        command: Option<Commands>,
     },
 
     /// Manage an operating-system service for this configuration.
@@ -124,7 +89,7 @@ pub enum CliConnection {
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum CliCommands {
+pub enum Commands {
     /// Run in daemon mode: continuously poll temperatures at a specified interval.
     /// Output can be directed to stdout or an MQTT broker.
     #[clap(verbatim_doc_comment)]
@@ -238,19 +203,23 @@ const fn about_text() -> &'static str {
 
 #[derive(Parser, Debug)]
 #[command(name="tempcol", author, version, about=about_text(), long_about = None, propagate_version = true)]
-pub struct CliArgs {
+pub struct Args {
     /// Path to the combined YAML configuration file.
     #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
-    pub config: String,
+    pub config: PathBuf,
 
     /// Configure verbosity of logging output.
     /// -v for info, -vv for debug, -vvv for trace. Default is off.
     #[command(flatten)]
-    pub verbose: Verbosity<WarnLevel>,
+    pub verbose: Verbosity<InfoLevel>,
+
+    /// Print console output as text; this does not change the MQTT output format.
+    #[arg(long, default_value = "false", global = true)]
+    pub no_json: bool,
 
     /// Connection type and operation overrides; omitted values use config.yml.
     #[command(subcommand)]
-    pub connection: Option<CliConnection>,
+    pub connection: Option<Connection>,
 
     /// Modbus I/O timeout for read/write operations; defaults to config.yml.
     /// Examples: "1s", "500ms".
@@ -291,8 +260,8 @@ mod tests {
     fn service_status_defaults_to_system_scope_without_a_name() {
         use device_daemon_core::service_cli::ServiceScope;
 
-        let args = CliArgs::try_parse_from(["tempcol", "service", "status"]).unwrap();
-        let Some(CliConnection::Service {
+        let args = Args::try_parse_from(["tempcol", "service", "status"]).unwrap();
+        let Some(Connection::Service {
             action: ServiceAction::Status(options),
         }) = args.connection
         else {

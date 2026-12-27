@@ -33,8 +33,6 @@ bin-dependencies = [
     "dep:log",
     "dep:clap-verbosity-flag",
     "dep:clap-num",
-    "dep:fundu",
-    "dep:rumqttc-v4-next",
     "dep:serde_json",
     "dep:yaml_serde",
     "dep:device-daemon-core",
@@ -63,10 +61,8 @@ log = { version = "0.4", optional = true }
 clap = { version = "4", optional = true }
 clap-verbosity-flag = { version = "3", optional = true }
 clap-num = { version = "1", optional = true }
-fundu = { version = "2", features = ["custom"], optional = true }
-rumqttc-v4-next = { version = "0.34", default-features = false, features = ["use-rustls"], optional = true }
 serde_json = { version = "1", optional = true }
-device-daemon-core = { version = "0.0.3", features = ["service-cli", "logging", "serial-scan"], optional = true }
+device-daemon-core = { version = "0.0.4", features = ["service-cli", "logging", "modbus", "serial-scan"], optional = true }
 
 [dev-dependencies]
 serde_json = "1"

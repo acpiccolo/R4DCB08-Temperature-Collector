@@ -1,33 +1,32 @@
 use anyhow::{Context, Result};
+use device_daemon_core::MqttConfig;
 use log::{debug, error, info, warn};
 use r4dcb08_lib::tokio_async_safe_client::SafeClient;
 use rumqttc::{Event, Incoming};
 use std::time::Duration;
 
-use crate::{commandline, mqtt};
+use crate::config::{OutputFormat, OutputMode, ResolvedConnection};
+use crate::mqtt;
 
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 pub async fn run(
-    connection: &commandline::CliConnection,
-    output: commandline::DaemonOutput,
+    connection: &ResolvedConnection,
+    output_mode: OutputMode,
     interval: Duration,
     timeout: Duration,
+    format: OutputFormat,
+    mqtt_config: &MqttConfig,
 ) -> Result<()> {
     anyhow::ensure!(
         !interval.is_zero(),
         "Polling interval must be greater than zero"
     );
-    info!("Starting daemon mode: output={output:?}, interval={interval:?}");
+    info!("Starting daemon mode: output_mode={output_mode:?}, interval={interval:?}");
 
-    let (publisher, mqtt_task) = if let commandline::DaemonOutput::Mqtt { mqtt_config } = &output {
-        let config = mqtt::MqttConfig::load(mqtt_config)
-            .await
-            .with_context(|| format!("Failed to open MQTT config file at '{mqtt_config}'"))?;
-        info!("Successfully loaded MQTT config: {config:?}");
-        let (publisher, mut event_loop) = config
-            .create_client()
-            .context("Failed to create MQTT client")?;
+    let (publisher, mqtt_task) = if output_mode == OutputMode::Mqtt {
+        let (publisher, mut event_loop) =
+            mqtt::create_client(mqtt_config).context("Failed to create MQTT client")?;
         let event_publisher = publisher.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -105,11 +104,24 @@ pub async fn run(
                     if let Err(error) = publisher.publish_hardware_availability("online").await {
                         warn!("{error}");
                     }
-                    if let Err(error) = publisher.publish_temperatures(&temperatures).await {
+                    if let Err(error) = publisher
+                        .publish_temperatures(&temperatures, format == OutputFormat::Individual)
+                        .await
+                    {
                         error!("{error:#}");
                     }
                 } else {
-                    println!("Temperatures (°C): {temperatures}");
+                    match format {
+                        OutputFormat::Json => {
+                            let values = mqtt::MqttPublisher::temperature_values(&temperatures);
+                            println!("{}", serde_json::to_string_pretty(&values)?);
+                        }
+                        OutputFormat::Individual => {
+                            for (index, temperature) in temperatures.iter().enumerate() {
+                                println!("CH{index}: {temperature} °C");
+                            }
+                        }
+                    }
                 }
             }
             Ok(Err(error)) => {

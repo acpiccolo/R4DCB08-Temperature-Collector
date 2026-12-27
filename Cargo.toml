@@ -20,6 +20,7 @@ default = ["bin-dependencies"]
 bin-dependencies = [
     "safe-client-async",
     "serde",
+    "telemetry",
     "tokio-rtu",
     "tokio-tcp",
     "tokio/rt-multi-thread",
@@ -28,45 +29,47 @@ bin-dependencies = [
     "tokio/fs",
     "tokio/signal",
     "dep:anyhow",
+    "dep:async-trait",
     "dep:log",
     "dep:clap-verbosity-flag",
     "dep:clap-num",
-    "dep:flexi_logger",
-    "dep:dialoguer",
     "dep:fundu",
     "dep:rumqttc-v4-next",
     "dep:serde_json",
     "dep:yaml_serde",
+    "dep:device-daemon-core",
     "clap/derive",
 ]
-tokio-rtu-sync = ["tokio-modbus/rtu-sync", "dep:tokio-serial"]
-tokio-rtu = ["tokio-modbus/rtu", "dep:tokio-serial"]
-tokio-tcp-sync = ["tokio/net", "tokio-modbus/tcp-sync", "dep:tokio-serial"]
-tokio-tcp = ["tokio/net", "tokio-modbus/tcp", "dep:tokio-serial"]
+tokio-rtu-sync = ["telemetry", "tokio-modbus/rtu-sync", "dep:tokio-serial"]
+tokio-rtu = ["telemetry", "tokio-modbus/rtu", "dep:tokio-serial"]
+tokio-tcp-sync = ["telemetry", "tokio/net", "tokio-modbus/tcp-sync", "dep:tokio-serial"]
+tokio-tcp = ["telemetry", "tokio/net", "tokio-modbus/tcp", "dep:tokio-serial"]
 serde = ["serde/derive"]
 safe-client-sync = ["tokio/sync"]
 safe-client-async = ["tokio/sync"]
+telemetry = ["dep:device-daemon-core"]
 
 [dependencies]
 thiserror = "2"
 tokio-modbus = { version = "0.17", default-features = false, optional = true }
 tokio-serial = { version = "5", optional = true }
 tokio = { version = "1", default-features = false, optional = true }
-serde = { version = "1.0", optional = true }
+serde = { version = "1.0", features = ["derive"] }
 yaml_serde = { version = "0.10", optional = true }
 # Requirements for bin
 anyhow = { version = "1", optional = true }
+async-trait = { version = "0.1", optional = true }
 log = { version = "0.4", optional = true }
 clap = { version = "4", optional = true }
 clap-verbosity-flag = { version = "3", optional = true }
 clap-num = { version = "1", optional = true }
-flexi_logger = { version = "0.32", optional = true }
-dialoguer = { version = "0.12", optional = true }
 fundu = { version = "2", features = ["custom"], optional = true }
 rumqttc-v4-next = { version = "0.34", default-features = false, features = ["use-rustls"], optional = true }
 serde_json = { version = "1", optional = true }
+device-daemon-core = { version = "0.0.3", features = ["service-cli", "logging", "serial-scan"], optional = true }
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 assert_matches = "1"
 
@@ -76,3 +79,6 @@ ignored = ["tokio"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+# [patch.crates-io]
+# device-daemon-core = { path = "../device-daemon-core" }

@@ -81,6 +81,9 @@
 
 pub mod protocol;
 
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+
 #[cfg_attr(
     docsrs,
     doc(cfg(any(

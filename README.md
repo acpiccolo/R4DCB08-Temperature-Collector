@@ -80,7 +80,7 @@ You can connect to the temperature collector via Modbus RTU (serial) or TCP.
 
 - **RTU (Serial):**
   ```sh
-  tempcol rtu --device /dev/ttyUSB0 --address 1 --baud-rate 9600 <COMMAND>
+  tempcol serial --device /dev/ttyUSB0 --address 1 --baud-rate 9600 <COMMAND>
   ```
 - **TCP:**
   ```sh
@@ -101,14 +101,18 @@ tempcol --help
 ```
 
 #### Device Discovery
-- **Scan for RTU Devices:** Detects connected R4DCB08 devices on the specified serial port.
+- **Scan for Devices:** Detects connected R4DCB08 devices on the configured serial bus or TCP endpoint.
   ```sh
-  tempcol rtu-scan --device /dev/ttyUSB0
+  # Scan the serial bus through all supported baud rates
+  tempcol serial scan --device /dev/ttyUSB0
+
+  # Scan a TCP endpoint up to address 42 without confirmation
+  tempcol tcp 192.168.0.222:502 scan --max-address 42 --force
   ```
 - **Query RTU Address:** Finds the address of a single connected device.
   ```sh
   # Ensure only one device is connected on the bus
-  tempcol rtu query-address
+  tempcol serial query-address
   ```
 
 #### Read Commands
@@ -118,80 +122,88 @@ tempcol --help
   ```
 - **Read Temperature Corrections:** Shows the correction values for all channels.
   ```sh
-  tempcol rtu --address 1 read-correction
+  tempcol serial --address 1 read-correction
   ```
 - **Read Baud Rate:** Displays the device's configured baud rate.
   ```sh
-  tempcol rtu --address 1 read-baud-rate
+  tempcol serial --address 1 read-baud-rate
   ```
 - **Read Auto-Report Interval:** Shows the automatic reporting interval.
   ```sh
-  tempcol rtu --address 1 read-automatic-report
+  tempcol serial --address 1 read-automatic-report
   ```
 - **Read All:** Reads all primary device values at once.
   ```sh
-  tempcol rtu --address 1 read-all
+  tempcol serial --address 1 read-all
   ```
 
 #### Set Commands
 - **Set Temperature Correction:** Applies a calibration offset to a sensor.
   ```sh
   # Set channel 0 correction to -1.5°C
-  tempcol rtu --address 1 set-correction 0 -1.5
+  tempcol serial --address 1 set-correction 0 -1.5
   ```
 - **Set Baud Rate:** Changes the device's baud rate (requires power cycle).
   ```sh
-  tempcol rtu --address 1 set-baud-rate 19200
+  tempcol serial --address 1 set-baud-rate 19200
   ```
 - **Set Device Address:** Assigns a new Modbus RTU address (1-247).
   ```sh
-  tempcol rtu --address 1 set-address 2
+  tempcol serial --address 1 set-address 2
   ```
 - **Set Auto-Report Interval:** Configures the automatic reporting time (0 to disable).
   ```sh
   # Set to report every 30 seconds
-  tempcol rtu --address 1 set-automatic-report 30
+  tempcol serial --address 1 set-automatic-report 30
   ```
 
 #### Daemon Mode
-Run continuously to poll for temperatures. The polling interval defaults to
-5 seconds and can be changed with `--poll-interval`.
+Run continuously to poll for temperatures. Daemon defaults come from `config.yml`
+and can be overridden with `--poll-interval`, `--format`, and `--output-mode`.
 
 - **Log to Console:**
   ```sh
   # Poll every 5 seconds and print to console
-  tempcol rtu --address 1 daemon --poll-interval 5s console
+  tempcol serial --address 1 daemon --poll-interval 5s --output-mode console
   ```
 - **Publish to MQTT:**
   ```sh
   # Poll and publish to an MQTT broker
-  tempcol tcp <IP:PORT> daemon mqtt --mqtt-config /path/to/mqtt.yaml
+  tempcol tcp <IP:PORT> daemon --output-mode mqtt
   ```
-  If `--mqtt-config` is omitted, `mqtt.yaml` is loaded from the current directory.
+
+The tool loads `config.yml` from the current directory by default. Use
+`--config <PATH>` to select another configuration file.
+
+Use `--format json` or `--format individual` to select JSON or individual
+values. MQTT individual mode publishes the eight retained channels under
+`<topic>/CH0` through `<topic>/CH7`.
 
 #### Other Commands
 - **Factory Reset:** Resets the device to its default settings (requires power cycle).
   ```sh
   # Warning: This is irreversible
-  tempcol rtu --address 1 factory-reset
+  tempcol serial --address 1 factory-reset
   ```
 
-### MQTT Configuration
+### Configuration
 
-Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
-that file from the current directory unless `--mqtt-config <PATH>` is supplied.
-The example shows every shared setting. Invalid configuration is reported as an
-error. TLS uses Rustls, and the daemon keeps running if the broker is
-unavailable. The implementation uses the asynchronous `rumqttc-v4-next` client.
+Configuration is provided by the tracked [`config.yml`](./config.yml). The file
+contains `connection`, `daemon`, `output`, and `mqtt` sections. Invalid
+configuration is reported as an error. TLS uses Rustls, and the daemon keeps
+running if the broker is unavailable. The implementation uses the asynchronous
+`rumqttc-v4-next` client.
 
-The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
-optional `username` and `password`, `topic` (`r4dcb08`), `client_id`
+The shared MQTT settings are `host` (`localhost`), `port` (`1883`), `tls`
+(`false`), optional `username` and `password`, `topic`
+(`r4dcb08/house/temperature`), `client_id`
 (`r4dcb08-temperature-collector`), `qos` (`0`, `1`, or `2`; default `0`), and
-`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
+`keep_alive` (`30s`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
 `MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
-`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
+`MQTT_QOS`, `MQTT_KEEP_ALIVE`, and `MQTT_KEEP_ALIVE_SECS`.
 
-All five device daemons use the same retained MQTT contract:
+All five device daemons use the same retained MQTT availability topics. When
+JSON format is selected, they publish the shared retained state envelope:
 
 - `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
@@ -205,7 +217,6 @@ Example envelope shape (`values` contains device-specific readings):
 
 ```json
 {
-  "schema_version": 1,
   "device": "r4dcb08",
   "timestamp_unix_ms": 1730000000000,
   "values": {}
@@ -215,10 +226,9 @@ Example envelope shape (`values` contains device-specific readings):
 #### Device-Specific MQTT Behavior
 
 The R4 `values` object contains the eight readings in `temperatures_c`. This
-read-only daemon does not subscribe to MQTT control topics. The old `<topic>/CH0`
-through `<topic>/CH7` and `<topic>/r4dcb08_availability` topics are no longer
-published; migrate consumers to `<topic>/state`. Hardware reconnection uses
-exponential backoff capped at 30 seconds.
+read-only daemon does not subscribe to MQTT control topics. JSON mode publishes
+the values to `<topic>/state`; individual mode publishes each channel on its
+own topic. Hardware reconnection uses exponential backoff capped at 30 seconds.
 
 ## Library Usage
 

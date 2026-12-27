@@ -16,25 +16,21 @@
 //!
 //! The CLI leverages the `r4dcb08_lib` crate for protocol definitions and client operations.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
-use dialoguer::Confirm;
-use flexi_logger::{Logger, LoggerHandle};
+use device_daemon_core::service::ServiceAction as CoreServiceAction;
 use log::*;
 use r4dcb08_lib::{protocol as proto, tokio_async_safe_client::SafeClient};
 use std::io::{stdout, Write};
 use std::{future::Future, panic, time::Duration};
 
 mod commandline;
+mod config;
 mod daemon;
 mod mqtt;
+mod scan;
 
-fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
-    let log_handle = Logger::try_with_env_or_str(loglevel.as_str())
-        .expect("Cannot init logging")
-        .start()
-        .expect("Cannot start logging");
-
+fn install_panic_hook() {
     panic::set_hook(Box::new(|panic_info| {
         let (filename, line, column) = panic_info
             .location()
@@ -59,7 +55,6 @@ fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
             cause_str
         );
     }));
-    log_handle
 }
 
 macro_rules! print_temperature {
@@ -143,169 +138,62 @@ async fn await_modbus<T>(
         .context("Modbus operation failed")
 }
 
-async fn rtu_scan(
-    device_name: &str,
-    baud_rate: &proto::BaudRate,
-    timeout: Duration,
-) -> Result<proto::Address> {
-    let builder = r4dcb08_lib::tokio_common::serial_port_builder(device_name, baud_rate);
-    let port = tokio_serial::SerialStream::open(&builder).with_context(|| {
-        format!("Cannot open serial port {device_name} for scanning at baud {baud_rate}")
-    })?;
-    let ctx = tokio_modbus::client::rtu::attach_slave(
-        port,
-        tokio_modbus::Slave(*proto::Address::BROADCAST),
-    );
-    let client = SafeClient::new(ctx);
-    await_modbus(timeout, client.read_address())
-        .await
-        .with_context(|| "Cannot read address")
-}
-
 /// Prompts the user for confirmation when an operation requires only one module on the bus.
-fn confirm_only_one_module_connected() -> Result<bool> {
+async fn confirm_only_one_module_connected() -> Result<bool> {
     println!(
         "WARNING: This operation should only be performed if a SINGLE R4DCB08 module \
          is connected to the Modbus RTU bus segment."
     );
     println!("Multiple devices may lead to unpredictable behavior or communication errors.");
-    Confirm::new()
-        .with_prompt("Do you want to continue with this understanding?")
-        .default(false)
-        .show_default(true)
-        .interact()
-        .context("Failed to get user confirmation.")
+    device_daemon_core::scan::confirm_yes_no(
+        "Do you want to continue with this understanding? [y/N] ",
+        Some("Please answer y or n. "),
+    )
+    .await
 }
 
-/// Handles the RTU scan command.
-///
-/// This function iterates through all supported baud rates and attempts to find a device.
-async fn handle_rtu_scan(
-    device: &str,
-    delay: Duration,
-    timeout: Duration,
-    log_level: LevelFilter,
-) -> Result<()> {
-    if !confirm_only_one_module_connected()? {
-        info!("RTU scan aborted by user.");
-        return Ok(());
-    }
-    info!("Starting RTU scan on device: {device}");
-    let baud_rates_to_scan = [
-        proto::BaudRate::B19200, // Start with common/faster rates
-        proto::BaudRate::B9600,
-        proto::BaudRate::B4800,
-        proto::BaudRate::B2400,
-        proto::BaudRate::B1200,
-    ];
-
-    for baud_rate in baud_rates_to_scan {
-        print!("Scanning at {baud_rate} baud on {device} ... ");
-        stdout().flush().context("Failed to flush stdout")?;
-
-        let scan_attempt_delay = check_rtu_delay(delay, &baud_rate);
-
-        match rtu_scan(device, &baud_rate, timeout).await {
-            Ok(address) => {
-                println!("SUCCESS!");
-                println!("  Device found with RS485 Address: {address}");
-                println!("  Communication established at Baud rate: {baud_rate}");
-                return Ok(()); // Exit after first successful find
-            }
-            Err(error) => {
-                println!("failed.");
-                // Log the detailed error only at trace or debug level for scan failures
-                if log_level >= LevelFilter::Debug {
-                    debug!("Scan error at {baud_rate} baud: {error:?}");
-                } else {
-                    trace!("Scan error at {baud_rate} baud: {error:?}"); // Keep for trace if needed
-                }
-                tokio::time::sleep(scan_attempt_delay).await;
-            }
-        }
-    }
-    // If loop completes, no device was found
-    bail!("No R4DCB08 device found on {device} across all supported baud rates.");
-}
-
-/// Creates a new R4DCB08 client based on the provided command-line arguments.
+/// Creates a new R4DCB08 client based on the resolved connection.
 pub(crate) async fn connect_context(
-    connection: &commandline::CliConnection,
+    connection: &config::ResolvedConnection,
     timeout: Duration,
 ) -> Result<tokio_modbus::client::Context> {
     match connection {
-        commandline::CliConnection::Tcp {
-            address: tcp_address_str,
-            slave,
-            ..
-        } => {
-            let socket_addr = tcp_address_str
-                .parse()
-                .with_context(|| format!("Invalid TCP address format: '{tcp_address_str}'"))?;
-            tokio::time::timeout(
-                timeout,
-                tokio_modbus::client::tcp::connect_slave(socket_addr, tokio_modbus::Slave(**slave)),
-            )
-            .await
-            .context("Timed out connecting to Modbus TCP device")?
-            .with_context(|| format!("Failed to connect to Modbus TCP device at {socket_addr}"))
-        }
-        commandline::CliConnection::Rtu {
+        config::ResolvedConnection::Tcp { address, slave } => tokio::time::timeout(
+            timeout,
+            tokio_modbus::client::tcp::connect_slave(*address, tokio_modbus::Slave(**slave)),
+        )
+        .await
+        .context("Timed out connecting to Modbus TCP device")?
+        .with_context(|| format!("Failed to connect to Modbus TCP device at {address}")),
+        config::ResolvedConnection::Serial {
             device,
             baud_rate,
             address,
-            command,
         } => {
-            let final_device_address = if command == &commandline::CliCommands::QueryAddress {
-                if !confirm_only_one_module_connected()? {
-                    info!("QueryAddress command aborted by user.");
-                    std::process::exit(0);
-                }
-                if address != &proto::Address::BROADCAST {
-                    info!(
-                        "Overriding specified address {address} with broadcast address {} for QueryAddress command.",
-                        proto::Address::BROADCAST
-                    );
-                }
-                proto::Address::BROADCAST
-            } else {
-                *address
-            };
-
             info!(
-                "Attempting to connect via RTU to device {device} (Address: {final_device_address}, Baud: {baud_rate})..."
+                "Attempting to connect via RTU to device {device} (Address: {address}, Baud: {baud_rate})..."
             );
             let builder = r4dcb08_lib::tokio_common::serial_port_builder(device, baud_rate);
             let port = tokio_serial::SerialStream::open(&builder)
                 .with_context(|| format!("Failed to open RTU serial device {device}"))?;
             Ok(tokio_modbus::client::rtu::attach_slave(
                 port,
-                tokio_modbus::Slave(*final_device_address),
+                tokio_modbus::Slave(**address),
             ))
-        }
-        commandline::CliConnection::RtuScan { .. } => {
-            bail!("RTU scan does not create a persistent client")
         }
     }
 }
 
-async fn create_safe_client<'a>(
-    connection: &'a commandline::CliConnection,
+async fn create_safe_client(
+    connection: &config::ResolvedConnection,
     delay: &mut Duration,
     timeout: Duration,
-) -> Result<(SafeClient, &'a commandline::CliCommands)> {
-    let command = match connection {
-        commandline::CliConnection::Tcp { command, .. }
-        | commandline::CliConnection::Rtu { command, .. } => command,
-        commandline::CliConnection::RtuScan { .. } => {
-            bail!("RTU scan should be handled separately")
-        }
-    };
-    if let commandline::CliConnection::Rtu { baud_rate, .. } = connection {
+) -> Result<SafeClient> {
+    if let config::ResolvedConnection::Serial { baud_rate, .. } = connection {
         *delay = check_rtu_delay(*delay, baud_rate);
     }
     let context = connect_context(connection, timeout).await?;
-    Ok((SafeClient::new(context), command))
+    Ok(SafeClient::new(context))
 }
 
 /// Handles the factory reset command.
@@ -332,11 +220,11 @@ async fn handle_factory_reset(
          A POWER CYCLE (disconnect and reconnect power) IS REQUIRED to complete the reset."
     );
 
-    if !Confirm::new()
-        .with_prompt("Are you sure you want to proceed with the factory reset?")
-        .default(false)
-        .show_default(true)
-        .interact()?
+    if !device_daemon_core::scan::confirm_yes_no(
+        "Are you sure you want to proceed with the factory reset? [y/N] ",
+        Some("Please answer y or n. "),
+    )
+    .await?
     {
         info!("Factory reset aborted by user.");
         return Ok(());
@@ -384,62 +272,97 @@ async fn handle_factory_reset(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = commandline::CliArgs::parse();
+    let mut args = commandline::CliArgs::parse();
 
     // 1. Initialize logging as early as possible
-    let _log_handle = logging_init(args.verbose.log_level_filter());
+    let _log_handle =
+        device_daemon_core::logging::init_flexi_logger(args.verbose.log_level_filter())?;
+    install_panic_hook();
     info!(
         "R4DCB08 CLI started. Log level: {}",
         args.verbose.log_level_filter()
     );
+    let config_path = args.config.clone();
 
-    // 2. Handle RTU Scan command separately as it has a different workflow
-    if let commandline::CliConnection::RtuScan { device } = &args.connection {
-        return handle_rtu_scan(
-            device,
-            args.delay,
-            args.timeout,
-            args.verbose.log_level_filter(),
-        )
-        .await;
+    if let Some(commandline::CliConnection::Service { action }) = &args.connection {
+        let (core_action, options) = action.as_core_parts();
+        if matches!(core_action, CoreServiceAction::Install) {
+            config::Config::load(&config_path)?;
+        }
+        return device_daemon_core::service_cli::manage_configured_service(
+            core_action,
+            "tempcol",
+            options,
+            std::path::Path::new(&config_path),
+            &["serial", "daemon", "--output-mode", "mqtt"],
+        );
     }
 
-    let command_to_execute = match &args.connection {
-        commandline::CliConnection::Tcp { command, .. }
-        | commandline::CliConnection::Rtu { command, .. } => command,
-        commandline::CliConnection::RtuScan { .. } => unreachable!(),
+    let config = config::Config::load(&config_path)?;
+    let timeout = args.timeout.unwrap_or(config.connection.timeout);
+    let delay = args.delay.unwrap_or(config.connection.delay);
+
+    let (mut connection, command) = config.resolve_connection(args.connection.take())?;
+    let command = command.unwrap_or(commandline::CliCommands::Daemon {
+        poll_interval: None,
+        format: None,
+        output_mode: None,
+    });
+    let effective_delay = match &connection {
+        config::ResolvedConnection::Serial { baud_rate, .. } => check_rtu_delay(delay, baud_rate),
+        config::ResolvedConnection::Tcp { .. } => delay,
     };
+
+    if let commandline::CliCommands::Scan { max_address, force } = command {
+        scan::run(&connection, max_address, force, timeout, effective_delay).await?;
+        return Ok(());
+    }
 
     if let commandline::CliCommands::Daemon {
         poll_interval,
-        output,
-    } = command_to_execute
+        format,
+        output_mode,
+    } = command
     {
-        let delay = match &args.connection {
-            commandline::CliConnection::Rtu { baud_rate, .. } => {
-                check_rtu_delay(args.delay, baud_rate)
-            }
-            _ => args.delay,
-        };
+        let interval = poll_interval.unwrap_or(config.daemon.poll_interval);
+        let output_mode = output_mode.unwrap_or(config.output.mode);
+        let format = format.unwrap_or(config.output.format);
         daemon::run(
-            &args.connection,
-            output.clone(),
-            delay.max(*poll_interval),
-            args.timeout,
+            &connection,
+            output_mode,
+            effective_delay.max(interval),
+            timeout,
+            format,
+            &config.mqtt,
         )
         .await?;
         return Ok(());
     }
 
     // 3. Setup for regular TCP/RTU commands
-    let mut delay = args.delay;
-    let timeout = args.timeout;
-    let (client, command_to_execute) =
-        create_safe_client(&args.connection, &mut delay, args.timeout).await?;
+    if matches!(&command, commandline::CliCommands::QueryAddress) {
+        if let config::ResolvedConnection::Serial { address, .. } = &mut connection {
+            if !confirm_only_one_module_connected().await? {
+                info!("QueryAddress command aborted by user.");
+                return Ok(());
+            }
+            if *address != proto::Address::BROADCAST {
+                info!(
+                    "Overriding specified address {address} with broadcast address {} for QueryAddress command.",
+                    proto::Address::BROADCAST
+                );
+                *address = proto::Address::BROADCAST;
+            }
+        }
+    }
+    let mut delay = delay;
+    let client = create_safe_client(&connection, &mut delay, timeout).await?;
 
     // 4. Execute the command
-    match command_to_execute {
-        commandline::CliCommands::Daemon { .. } => unreachable!(),
+    match command {
+        commandline::CliCommands::Daemon { .. } | commandline::CliCommands::Scan { .. } => {
+            unreachable!()
+        }
         commandline::CliCommands::Read => {
             info!("Executing: Read Temperatures");
             print_temperature!(&client, timeout);
@@ -475,7 +398,7 @@ async fn main() -> Result<()> {
         }
         commandline::CliCommands::SetCorrection { channel, value } => {
             info!("Executing: Set Temperature Correction for Channel {channel} to {value} °C");
-            await_modbus(timeout, client.set_temperature_correction(*channel, *value))
+            await_modbus(timeout, client.set_temperature_correction(channel, value))
                 .await
                 .with_context(|| {
                     format!("Failed to set temperature correction for channel {channel} to {value}")
@@ -486,7 +409,7 @@ async fn main() -> Result<()> {
         }
         commandline::CliCommands::SetBaudRate { new_baud_rate } => {
             info!("Executing: Set Baud Rate to {new_baud_rate}");
-            await_modbus(timeout, client.set_baud_rate(*new_baud_rate))
+            await_modbus(timeout, client.set_baud_rate(new_baud_rate))
                 .await
                 .with_context(|| format!("Failed to set baud rate to {new_baud_rate}"))?;
             println!(
@@ -497,7 +420,7 @@ async fn main() -> Result<()> {
             address: new_address,
         } => {
             info!("Executing: Set Device Address to {new_address}");
-            await_modbus(timeout, client.set_address(*new_address))
+            await_modbus(timeout, client.set_address(new_address))
                 .await
                 .with_context(|| format!("Failed to set new RS485 address to {new_address}"))?;
             println!(
@@ -509,7 +432,7 @@ async fn main() -> Result<()> {
                 "Executing: Set Automatic Report Interval to {} seconds",
                 report_time.as_secs()
             );
-            await_modbus(timeout, client.set_automatic_report(*report_time))
+            await_modbus(timeout, client.set_automatic_report(report_time))
                 .await
                 .with_context(|| {
                     format!(

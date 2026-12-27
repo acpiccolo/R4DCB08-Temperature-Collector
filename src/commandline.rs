@@ -1,7 +1,9 @@
-use crate::mqtt::MqttConfig;
+use crate::config::DEFAULT_CONFIG_FILE;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
+pub use device_daemon_core::service_cli::ServiceAction;
+pub use device_daemon_core::{OutputFormat, OutputMode};
 use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use r4dcb08_lib::protocol as proto;
 use std::time::Duration;
@@ -41,14 +43,6 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Duration::try_from(parsed).map_err(|error| error.to_string())
 }
 
-fn default_device_name() -> String {
-    if cfg!(target_os = "windows") {
-        String::from("COM1") // Common default for Windows, though may vary.
-    } else {
-        String::from("/dev/ttyUSB0") // Common default for USB-to-serial adapters on Linux.
-    }
-}
-
 fn parse_channel(s: &str) -> Result<proto::Channel, String> {
     let channel_num =
         clap_num::maybe_hex::<u8>(s).map_err(|e| format!("Invalid channel number format: {e}"))?;
@@ -86,63 +80,46 @@ fn parse_degree_celsius(s: &str) -> Result<proto::Temperature, String> {
 pub enum CliConnection {
     /// Connect to a temperature collector via Modbus TCP.
     Tcp {
-        /// The IP address or hostname and port of the Modbus TCP device.
+        /// The IP address or hostname and port of the Modbus TCP device; defaults to config.yml.
         /// Example: "192.168.1.100:502" or "modbus-gateway.local:502".
-        address: String,
+        #[arg(short, long)]
+        address: Option<String>,
 
-        /// Modbus slave address from 1 to 247
-        #[arg(short, long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        slave: proto::Address,
+        /// Modbus slave address from 1 to 247; defaults to config.yml.
+        #[arg(short, long, value_parser = parse_address)]
+        slave: Option<proto::Address>,
 
         /// TCP-specific commands for the connected device.
         #[command(subcommand)]
-        command: CliCommands,
+        command: Option<CliCommands>,
     },
-    /// Connect to a temperature collector via Modbus RTU (Serial).
-    Rtu {
-        /// Serial port device name.
+    /// Connect via Modbus RTU over a serial port.
+    Serial {
+        /// Serial port device name; defaults to config.yml.
         /// Examples: "/dev/ttyUSB0" (Linux), "COM3" (Windows).
-        #[arg(short, long, default_value_t = default_device_name())]
-        device: String,
+        #[arg(short, long)]
+        device: Option<String>,
 
-        /// Baud rate for serial communication.
+        /// Baud rate for serial communication; defaults to config.yml.
         /// Must match the device's configured baud rate.
         /// Supported values: 1200, 2400, 4800, 9600, 19200.
-        #[arg(long, default_value_t = proto::BaudRate::default(), value_parser = parse_baud_rate)]
-        baud_rate: proto::BaudRate,
+        #[arg(long, value_parser = parse_baud_rate)]
+        baud_rate: Option<proto::BaudRate>,
 
-        /// The Modbus RTU device address.
+        /// The Modbus RTU device address; defaults to config.yml.
         /// Must be unique on the RS485 bus, ranging from 1 to 247.
-        #[arg(short, long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        address: proto::Address,
+        #[arg(short, long, value_parser = parse_address)]
+        address: Option<proto::Address>,
 
         /// RTU-specific commands for the connected device.
         #[command(subcommand)]
-        command: CliCommands,
+        command: Option<CliCommands>,
     },
-    /// Scan a Modbus RTU (Serial) bus for R4DCB08 devices.
-    /// This command attempts to find devices by trying all supported baud rates
-    /// and querying for a response using the broadcast address.
-    /// **Warning:** Ensure only R4DCB08 devices or devices that do not conflict
-    /// with this scan are on the bus segment being scanned.
-    #[clap(verbatim_doc_comment)]
-    RtuScan {
-        /// Serial port device name to scan.
-        /// Examples: "/dev/ttyUSB0" (Linux), "COM3" (Windows).
-        #[arg(short, long, default_value_t = default_device_name())]
-        device: String,
-    },
-}
 
-#[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum DaemonOutput {
-    /// Continuously read temperatures and print them to the standard output (console).
-    Console,
-    /// Continuously read temperatures and publish them to an MQTT broker.
-    Mqtt {
-        /// The configuration file for the MQTT broker
-        #[arg(long, default_value_t = MqttConfig::DEFAULT_CONFIG_FILE.to_string())]
-        mqtt_config: String,
+    /// Manage an operating-system service for this configuration.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 }
 
@@ -152,13 +129,25 @@ pub enum CliCommands {
     /// Output can be directed to stdout or an MQTT broker.
     #[clap(verbatim_doc_comment)]
     Daemon {
-        /// Interval for fetching temperatures (e.g., "10s", "1m")
-        #[arg(value_parser = parse_duration, short, long, default_value = "5sec", verbatim_doc_comment)]
-        poll_interval: Duration,
+        /// Interval for fetching temperatures (e.g., "10s", "1m"); defaults to config.yml.
+        #[arg(value_parser = parse_duration, short, long, verbatim_doc_comment)]
+        poll_interval: Option<Duration>,
+        /// Output as a JSON document or as individual values/topics; defaults to config.yml.
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+        /// Console or MQTT output; defaults to config.yml.
+        #[arg(long, value_enum)]
+        output_mode: Option<OutputMode>,
+    },
 
-        /// Specifies the output.
-        #[command(subcommand)]
-        output: DaemonOutput,
+    /// Scan the configured serial bus or TCP endpoint for the module.
+    Scan {
+        /// Highest Modbus address to scan.
+        #[arg(long, default_value_t = proto::Address::MAX)]
+        max_address: u8,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Read and display the current temperatures from all sensor channels.
@@ -250,26 +239,30 @@ const fn about_text() -> &'static str {
 #[derive(Parser, Debug)]
 #[command(name="tempcol", author, version, about=about_text(), long_about = None, propagate_version = true)]
 pub struct CliArgs {
+    /// Path to the combined YAML configuration file.
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
+    pub config: String,
+
     /// Configure verbosity of logging output.
     /// -v for info, -vv for debug, -vvv for trace. Default is off.
     #[command(flatten)]
     pub verbose: Verbosity<WarnLevel>,
 
-    /// Specifies the connection method and device-specific commands.
+    /// Connection type and operation overrides; omitted values use config.yml.
     #[command(subcommand)]
-    pub connection: CliConnection,
+    pub connection: Option<CliConnection>,
 
-    /// Modbus I/O timeout for read/write operations.
+    /// Modbus I/O timeout for read/write operations; defaults to config.yml.
     /// Examples: "1s", "500ms".
-    #[arg(global = true, long, default_value = "200ms", value_parser = parse_duration, verbatim_doc_comment)]
-    pub timeout: Duration,
+    #[arg(global = true, long, value_parser = parse_duration, verbatim_doc_comment)]
+    pub timeout: Option<Duration>,
 
-    /// Minimum delay between multiple Modbus commands sent to the same device.
+    /// Minimum delay between multiple Modbus commands sent to the same device; defaults to config.yml.
     /// Important for Modbus RTU, especially with USB-to-RS485 converters that need time
     /// to switch between transmitting (TX) and receiving (RX) modes.
     /// Examples: "50ms", "100ms".
-    #[arg(global = true, long, default_value = "50ms", value_parser = parse_duration, verbatim_doc_comment)]
-    pub delay: Duration,
+    #[arg(global = true, long, value_parser = parse_duration, verbatim_doc_comment)]
+    pub delay: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -291,6 +284,44 @@ mod tests {
         assert_eq!(
             parse_duration("1year").unwrap(),
             Duration::from_secs(31_557_600)
+        );
+    }
+
+    #[test]
+    fn service_status_defaults_to_system_scope_without_a_name() {
+        use device_daemon_core::service_cli::ServiceScope;
+
+        let args = CliArgs::try_parse_from(["tempcol", "service", "status"]).unwrap();
+        let Some(CliConnection::Service {
+            action: ServiceAction::Status(options),
+        }) = args.connection
+        else {
+            panic!("expected service status command");
+        };
+        assert_eq!(options.scope, ServiceScope::System);
+        assert_eq!(options.name, None);
+    }
+
+    #[test]
+    fn service_actions_and_scopes_map_to_core_types() {
+        use device_daemon_core::service::{
+            ServiceAction as CoreServiceAction, ServiceScope as CoreServiceScope,
+        };
+        use device_daemon_core::service_cli::{ServiceOptions, ServiceScope};
+
+        let options = ServiceOptions {
+            name: Some("tempcol".to_owned()),
+            scope: ServiceScope::User,
+            run_as: None,
+        };
+        let cli_action = ServiceAction::Install(options.clone());
+        let (action, mapped_options) = cli_action.as_core_parts();
+        assert_eq!(action, CoreServiceAction::Install);
+        assert_eq!(mapped_options, &options);
+        assert_eq!(ServiceScope::User.into_core_scope(), CoreServiceScope::User);
+        assert_eq!(
+            ServiceScope::System.into_core_scope(),
+            CoreServiceScope::System
         );
     }
 }

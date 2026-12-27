@@ -1,0 +1,57 @@
+# Complete R4DCB08 configuration. CLI options override values in this file.
+
+connection:
+  # "serial" for RS485, or "tcp" for a Modbus TCP gateway.
+  mode: serial
+  # Modbus operation timeout; must be greater than zero.
+  timeout: 200ms
+  # Delay between Modbus requests. Serial mode enforces the protocol minimum.
+  delay: 50ms
+  tcp:
+    # Socket address in host:port form.
+    address: 127.0.0.1:502
+    # Modbus slave ID; valid range: 1..=247.
+    slave: 1
+  serial:
+    # Without an override, Linux uses /dev/ttyUSB0 and Windows uses COM1.
+    # Uncomment exactly one only to use a different device:
+    # device: /dev/ttyUSB0
+    # device: COM1
+    # Supported rates: 1200, 2400, 4800, 9600, or 19200.
+    baud_rate: 9600
+    # Modbus slave ID; valid range: 1..=247.
+    address: 1
+
+daemon:
+  # Poll interval; valid range: 1s..=24h.
+  poll_interval: 5s
+
+output:
+  # Daemon output destination: "console" or "mqtt".
+  mode: console
+  # Output encoding: "json" or individual values/topics.
+  format: json
+
+mqtt:
+  # Broker host; must not be empty.
+  host: localhost
+  # Broker TCP port; valid range: 1..=65535.
+  port: 1883
+  # Enable TLS for the broker connection.
+  tls: false
+  # Optional broker credentials; a password requires a username.
+  # username: mqtt_user
+  # password: mqtt_password
+  # Base topic; must not be empty or contain MQTT wildcards (+ or #).
+  topic: r4dcb08/house/temperature
+  # MQTT client ID; must not be empty.
+  client_id: r4dcb08-temperature-collector
+  # Telemetry QoS; valid values: 0, 1, or 2. Status uses retained QoS 1.
+  qos: 0
+  # Keep-alive; valid range: whole seconds from 1s to 65535s.
+  keep_alive: 30s
+
+# MQTT settings can also be overridden with MQTT_HOST, MQTT_PORT, MQTT_TLS,
+# MQTT_USERNAME, MQTT_PASSWORD, MQTT_TOPIC, MQTT_CLIENT_ID, MQTT_QOS,
+# MQTT_KEEP_ALIVE, and MQTT_KEEP_ALIVE_SECS.
+# MQTT control commands are not supported for R4DCB08.
